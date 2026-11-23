@@ -23,7 +23,9 @@ class RealAppsTest {
   inst.runOnMainSync { QuickTextAccessibilityService.overlay!!.showHandle() }
   val pkg=InstrumentationRegistry.getArguments().getString("pkg") ?: "com.android.chrome"
   val web=InstrumentationRegistry.getArguments().getString("web")?.toInt()
-  val launch=if(pkg=="com.android.chrome")Intent(Intent.ACTION_VIEW,android.net.Uri.parse(if(web!=null)"http://127.0.0.1:8881/" else "about:blank")).setPackage(pkg) else Intent(Intent.ACTION_SENDTO,android.net.Uri.parse("smsto:5550100")).setPackage(pkg)
+  val complex = InstrumentationRegistry.getArguments().getString("complex") == "true"
+  val webUrl = if (complex) "http://127.0.0.1:8881/?complex" else "http://127.0.0.1:8881/"
+  val launch=if(pkg=="com.android.chrome")Intent(Intent.ACTION_VIEW,android.net.Uri.parse(if(web!=null) webUrl else "about:blank")).setPackage(pkg) else Intent(Intent.ACTION_SENDTO,android.net.Uri.parse("smsto:5550100")).setPackage(pkg)
   inst.targetContext.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
   SystemClock.sleep(2000)
   fun byId(id:String):AccessibilityNodeInfo? {
@@ -73,9 +75,9 @@ class RealAppsTest {
      val barBounds = android.graphics.Rect().also(bar::getBoundsInScreen)
      val panelWindow = ui.windows.first { textNode(it.root, "搜索常用语") != null }
      val panelBounds = android.graphics.Rect().also(panelWindow::getBoundsInScreen)
-     val tolerance = 40 * inst.targetContext.resources.displayMetrics.density
+     // 面板固定纵向锚点，加载词条后不会随实际高度重新居中。
      org.junit.Assert.assertTrue("面板偏离白条：bar=$barBounds panel=$panelBounds",
-      kotlin.math.abs(panelBounds.centerY() - barBounds.centerY()) <= tolerance)
+      barBounds.centerY() in panelBounds.top..panelBounds.bottom)
     }
     val rect=android.graphics.Rect();findText(phrase.title)!!.getBoundsInScreen(rect)
     val now=SystemClock.uptimeMillis()

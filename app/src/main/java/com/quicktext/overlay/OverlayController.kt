@@ -616,6 +616,7 @@ class OverlayController(private val context: Context) {
     fun hidePanel(immediate:Boolean=false) {
         focusCheck?.cancel(); focusCheck = null
         targetCapture?.cancel(); targetCapture = null
+        QuickTextAccessibilityService.instance?.releasePanelNode()
         opening?.cancel();opening=null
         updatePanel = null
         endSearch?.invoke(); endSearch = null

@@ -9,18 +9,30 @@ import android.view.accessibility.AccessibilityWindowInfo
 import com.quicktext.overlay.OverlayController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 class QuickTextAccessibilityService : AccessibilityService() {
     private data class Target(val pkg: String, val window: Int, val id: String?, val path: List<Int>, val cls: String)
     private var target: Target? = null
     private var sessionPackage: String? = null
+    @Volatile private var trackedNode: AccessibilityNodeInfo? = null
     private data class CursorWarning(val target: Target, val textHash: Int, val start: Int, val end: Int)
     private var cursorWarning: CursorWarning? = null
     @Volatile var lastFailure: String = ""; private set
     private fun fail(reason: String): Boolean { lastFailure = reason; return false }
     private fun appWindows() = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
         .sortedByDescending { if (it.isFocused) 2 else if (it.isActive) 1 else 0 }
+    private fun foregroundWindow() = appWindows().firstOrNull { it.isFocused || it.isActive }
+
+    private fun refreshFocused(node: AccessibilityNodeInfo, window: AccessibilityWindowInfo? = foregroundWindow()): Boolean =
+        window?.id == node.windowId && node.refresh() && node.isFocused && node.isEditable && !node.isPassword &&
+            node.packageName?.toString() == sessionPackage
+
+    @Suppress("DEPRECATION")
+    private fun trackedCopy(): AccessibilityNodeInfo? = trackedNode?.let { AccessibilityNodeInfo.obtain(it) }
+
+    fun releasePanelNode() { trackedNode = null }
     private fun freshFocus(): AccessibilityNodeInfo? {
         if (Build.VERSION.SDK_INT >= 33) clearCache()
         val foreground = appWindows().firstOrNull { it.isFocused || it.isActive } ?: return null
@@ -43,6 +55,8 @@ class QuickTextAccessibilityService : AccessibilityService() {
         return if (queue.isEmpty()) found else null
     }
     private fun describe(node: AccessibilityNodeInfo): Target {
+        val id = node.viewIdResourceName
+        if (id != null) return Target(node.packageName.toString(), node.windowId, id, emptyList(), node.className.toString())
         val path = mutableListOf<Int>()
         var current = node
         repeat(64) {
@@ -53,13 +67,18 @@ class QuickTextAccessibilityService : AccessibilityService() {
         return Target(node.packageName.toString(), node.windowId, node.viewIdResourceName, path.reversed(), node.className.toString())
     }
     suspend fun captureTarget() = withContext(Dispatchers.IO) {
+        trackedNode = null
         target = null
         sessionPackage = appWindows().firstOrNull { it.isFocused || it.isActive }?.root?.packageName?.toString()
         repeat(4) {
             val node = freshFocus()
             if (node != null) {
                 sessionPackage = node.packageName?.toString()
-                if (!node.isPassword) target = describe(node)
+                if (!node.isPassword) {
+                    target = describe(node)
+                    ensureActive()
+                    trackedNode = node
+                }
                 return@withContext
             }
             delay(60)
@@ -70,6 +89,9 @@ class QuickTextAccessibilityService : AccessibilityService() {
         val pkg = foreground.root?.packageName?.toString() ?: return@withContext true
         if (sessionPackage != null && pkg != sessionPackage) return@withContext false
         val original = target ?: return@withContext true
+        // 面板会话内只复用可刷新且仍有输入焦点的节点。节点失效时再重新扫描网页。
+        val tracked = trackedCopy()
+        if (tracked != null && refreshFocused(tracked, foreground)) return@withContext true
         val focused = freshFocus() ?: return@withContext false
         focused.windowId == original.window && matches(focused)
     }
@@ -87,13 +109,16 @@ class QuickTextAccessibilityService : AccessibilityService() {
     suspend fun fill(text: String): Boolean = withContext(Dispatchers.IO) {
         lastFailure = ""
         var node: AccessibilityNodeInfo? = null
+        var reused = false
         for (attempt in 0..3) {
+            val tracked = trackedCopy()
+            if (tracked != null && refreshFocused(tracked)) { node = tracked; reused = true; break }
             val fresh = freshFocus()
             if (fresh != null && matches(fresh)) { node = fresh; break }
             delay(60)
         }
         val input = node ?: return@withContext fail("请点击原应用的普通输入框，再点词条即可")
-        target = describe(input)
+        if (!reused) target = describe(input)
         cursorWarning?.let { warning ->
             if (warning.target == target && warning.textHash == input.text?.toString().orEmpty().hashCode() &&
                 warning.start == input.textSelectionStart && warning.end == input.textSelectionEnd)
@@ -101,11 +126,14 @@ class QuickTextAccessibilityService : AccessibilityService() {
         }
         cursorWarning = null
         val old = if (input.isShowingHintText) "" else input.text?.toString().orEmpty()
-        var ancestor: AccessibilityNodeInfo? = input
-        var webEditor = false
-        repeat(40) { if (ancestor?.className?.toString() == "android.webkit.WebView") webEditor = true; ancestor = ancestor?.parent }
-        fun sameEditorText(actual: CharSequence?, expected: String) = actual?.toString() == expected ||
-            (webEditor && actual?.toString() == expected + "\n") // Chromium 富文本的结尾段落标记。
+        val webEditor by lazy {
+            generateSequence(input) { it.parent }.take(40).any { it.className?.toString() == "android.webkit.WebView" }
+        }
+        fun sameEditorText(actual: CharSequence?, expected: String): Boolean {
+            val value = actual?.toString()
+            // 只有遇到 Chromium 富文本的结尾段落标记才去查祖先节点。
+            return value == expected || (value == expected + "\n" && webEditor)
+        }
         // 用户授权的 Android 13+ 无障碍输入连接：保留原输入法和富文本 DOM 光标。
         // 仅对已验证的非密码目标使用，且连接包名和实际文本必须一致。
         if (Build.VERSION.SDK_INT >= 33) {
@@ -117,12 +145,13 @@ class QuickTextAccessibilityService : AccessibilityService() {
                     val a = minOf(before.selectionStart,before.selectionEnd)
                     val b = maxOf(before.selectionStart,before.selectionEnd)
                     if (a in 0..old.length && b in 0..old.length) {
-                        val current = freshFocus()
-                        if (current == null || !matches(current)) return@withContext fail("输入焦点已改变，请点击原输入框")
+                        if (!refreshFocused(input) || (if (input.isShowingHintText) "" else input.text?.toString().orEmpty()) != old)
+                            return@withContext fail("输入焦点或文字已改变，请重新点选词条")
                         val expected = old.substring(0,a)+text+old.substring(b)
                         connection.commitText(text,1,null)
-                        repeat(5) {
-                            delay(80)
+                        // 快速编辑器可立即确认；较慢的网页仍有相同的重试时间。
+                        for (waitMs in longArrayOf(0, 24, 56, 100, 100, 120)) {
+                            if (waitMs != 0L) delay(waitMs)
                             val after = connection.getSurroundingText(100000,100000,0)
                             if (after != null && after.offset == 0 && sameEditorText(after.text, expected) &&
                                 after.selectionStart == a+text.length && after.selectionEnd == a+text.length)
@@ -144,20 +173,21 @@ class QuickTextAccessibilityService : AccessibilityService() {
         if (!input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
         })) return@withContext fail("当前应用拒绝直接修改文字")
-        var confirmed = false
-        repeat(4) {
-            if (!confirmed) {
-                delay(60)
-                confirmed = input.refresh() && input.text?.toString() == value
-            }
+        var confirmed = input.refresh() && input.text?.toString() == value
+        for (attempt in 1..4) {
+            if (confirmed) break
+            delay(60)
+            confirmed = input.refresh() && input.text?.toString() == value
         }
         if (!confirmed) return@withContext fail("写入结果尚未确认，请先检查输入框，避免重复插入")
         input.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
             putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, left + text.length)
             putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, left + text.length)
         })
+        val caret = left + text.length
+        if (input.refresh() && input.textSelectionStart == caret && input.textSelectionEnd == caret) return@withContext true
         delay(80)
-        if (input.refresh() && (input.textSelectionStart != left+text.length || input.textSelectionEnd != left+text.length)) {
+        if (input.refresh() && (input.textSelectionStart != caret || input.textSelectionEnd != caret)) {
             cursorWarning = CursorWarning(describe(input), value.hashCode(), input.textSelectionStart, input.textSelectionEnd)
             return@withContext fail("文字已填入，但此编辑器光标不可靠，请先在原框定位光标")
         }
