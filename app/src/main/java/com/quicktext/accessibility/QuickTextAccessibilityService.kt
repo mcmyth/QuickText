@@ -65,6 +65,14 @@ class QuickTextAccessibilityService : AccessibilityService() {
             delay(60)
         }
     }
+    suspend fun panelTargetStillFocused(): Boolean = withContext(Dispatchers.IO) {
+        val foreground = appWindows().firstOrNull { it.isFocused || it.isActive } ?: return@withContext false
+        val pkg = foreground.root?.packageName?.toString() ?: return@withContext true
+        if (sessionPackage != null && pkg != sessionPackage) return@withContext false
+        val original = target ?: return@withContext true
+        val focused = freshFocus() ?: return@withContext false
+        focused.windowId == original.window && matches(focused)
+    }
     private fun matches(node: AccessibilityNodeInfo): Boolean {
         if (node.isPassword || !node.isEditable || !node.isFocused) return false
         val pkg = node.packageName?.toString()
@@ -156,7 +164,13 @@ class QuickTextAccessibilityService : AccessibilityService() {
         true
     }
     override fun onServiceConnected() { instance = this; overlay?.removeAll(); com.quicktext.ServiceRuntime.connected(true); overlay = OverlayController(this).also { it.showHandle() } }
-    override fun onAccessibilityEvent(event: AccessibilityEvent) { }
+    override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_VIEW_FOCUSED,
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> overlay?.recheckFocus()
+        }
+    }
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) { super.onConfigurationChanged(newConfig); overlay?.onConfigurationChanged() }
     override fun onInterrupt() { overlay?.hidePanel(); target = null; sessionPackage = null }
     override fun onDestroy() { overlay?.removeAll(); overlay = null; instance = null; com.quicktext.ServiceRuntime.connected(false); super.onDestroy() }

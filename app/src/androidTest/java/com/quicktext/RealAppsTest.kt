@@ -20,6 +20,7 @@ class RealAppsTest {
   android.provider.Settings.Secure.putString(resolver,key,previous.split(':').filter{it!=component}.joinToString(":"));SystemClock.sleep(300)
   android.provider.Settings.Secure.putString(resolver,key,(previous.split(':').filter{it.isNotBlank()}+component).distinct().joinToString(":"));android.provider.Settings.Secure.putInt(resolver,"accessibility_enabled",1);ui.dropShellPermissionIdentity()
   SystemClock.sleep(1500)
+  inst.runOnMainSync { QuickTextAccessibilityService.overlay!!.showHandle() }
   val pkg=InstrumentationRegistry.getArguments().getString("pkg") ?: "com.android.chrome"
   val web=InstrumentationRegistry.getArguments().getString("web")?.toInt()
   val launch=if(pkg=="com.android.chrome")Intent(Intent.ACTION_VIEW,android.net.Uri.parse(if(web!=null)"http://127.0.0.1:8881/" else "about:blank")).setPackage(pkg) else Intent(Intent.ACTION_SENDTO,android.net.Uri.parse("smsto:5550100")).setPackage(pkg)
@@ -66,13 +67,23 @@ class RealAppsTest {
     SystemClock.sleep(200)
     inst.runOnMainSync{QuickTextAccessibilityService.overlay!!.showPanel("真实应用验证")}
     waitUntil{findText(phrase.title)!=null}
+    waitUntil { findText("QuickText 入口") != null }
+    val bar = checkNotNull(findText("QuickText 入口"))
+    run {
+     val barBounds = android.graphics.Rect().also(bar::getBoundsInScreen)
+     val panelWindow = ui.windows.first { textNode(it.root, "搜索常用语") != null }
+     val panelBounds = android.graphics.Rect().also(panelWindow::getBoundsInScreen)
+     val tolerance = 40 * inst.targetContext.resources.displayMetrics.density
+     org.junit.Assert.assertTrue("面板偏离白条：bar=$barBounds panel=$panelBounds",
+      kotlin.math.abs(panelBounds.centerY() - barBounds.centerY()) <= tolerance)
+    }
     val rect=android.graphics.Rect();findText(phrase.title)!!.getBoundsInScreen(rect)
     val now=SystemClock.uptimeMillis()
     for(action in listOf(android.view.MotionEvent.ACTION_DOWN,android.view.MotionEvent.ACTION_UP)){
      val event=android.view.MotionEvent.obtain(now,SystemClock.uptimeMillis(),action,rect.exactCenterX(),rect.exactCenterY(),0);event.source=android.view.InputDevice.SOURCE_TOUCHSCREEN;org.junit.Assert.assertTrue(ui.injectInputEvent(event,true));event.recycle()
     }
     val expected=when(mode){0->phrase.content;1->"甲${phrase.content}乙丙";else->"甲${phrase.content}丙"}
-    waitUntil{findText("关闭面板")==null}
+    waitUntil{findText("搜索常用语")==null}
     waitUntil{byId(inputId)?.text?.toString()==expected}
     org.junit.Assert.assertTrue(byId(inputId)!!.isFocused)
     val cursor=if(web==2)QuickTextAccessibilityService.instance!!.inputMethod!!.currentInputConnection!!.getSurroundingText(100000,100000,0)!!.selectionStart else byId(inputId)!!.textSelectionStart

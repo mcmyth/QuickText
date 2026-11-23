@@ -44,11 +44,11 @@ class UiLifecycleTest {
             }
             SystemClock.sleep(400)
             tap("新增常用语")
-            waitFor{nodes().count{it.isEditable}==2}
+            waitFor{nodes().count{it.isEditable}==3}
             val fields=nodes().filter{it.isEditable}
             val title="旋转保留标题";val body="旋转后仍保留🙂\n第二行"
             fields[0].performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,android.os.Bundle().apply{putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,title)})
-            fields[1].performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,android.os.Bundle().apply{putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,body)})
+            fields[2].performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,android.os.Bundle().apply{putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,body)})
             ui.setRotation(UiAutomation.ROTATION_FREEZE_90)
             waitFor{nodes().any{it.isEditable && it.text?.toString()==body} && nodes().any{it.isEditable && it.text?.toString()==title}}
             ui.setRotation(UiAutomation.ROTATION_FREEZE_0)

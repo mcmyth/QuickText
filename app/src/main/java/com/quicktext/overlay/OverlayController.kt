@@ -1,6 +1,7 @@
 package com.quicktext.overlay
 
 import android.content.Context
+import android.animation.ValueAnimator
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -11,11 +12,16 @@ import android.os.Looper
 import android.content.res.Configuration
 import android.graphics.Rect
 import com.quicktext.ServiceRuntime
+import com.quicktext.ClipboardHistoryFeature
 import kotlin.math.abs
 import com.quicktext.accessibility.QuickTextAccessibilityService
 import com.quicktext.data.QuickTextDatabase
+import com.quicktext.data.PhraseDao
+import com.quicktext.data.Phrase
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.catch
+import androidx.core.widget.doAfterTextChanged
 
 class OverlayController(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -23,8 +29,32 @@ class OverlayController(private val context: Context) {
     private var panel: View? = null
     private var handle: View? = null
     private var opening: Job? = null
+    private var targetCapture: Job? = null
+    private var focusCheck: Job? = null
     private var filling: Job? = null
-    private var listJob: Job? = null
+    private var searchActive = false
+    private var endSearch: (() -> Unit)? = null
+    private var updatePanel: (() -> Unit)? = null
+    private var cachedCategories = emptyList<String>()
+    private var cachedPhrases = emptyList<Phrase>()
+    private var cachedClips = emptyList<Phrase>()
+    private val dao = QuickTextDatabase.get(context).phraseDao()
+    init {
+        // 服务启动后提前订阅；打开、搜索和切换分类只使用内存中的最新快照。
+        scope.launch {
+            combine(dao.categories(), dao.observe("", "全部")) { categories, phrases -> categories to phrases }
+                .catch { if (it is CancellationException) throw it }
+                .collect { (categories, phrases) ->
+                    cachedCategories = categories
+                    cachedPhrases = phrases
+                    updatePanel?.invoke()
+                }
+        }
+        if (ClipboardHistoryFeature.enabled) scope.launch {
+            dao.observe("", PhraseDao.CLIPBOARD).catch { if (it is CancellationException) throw it }
+                .collect { cachedClips = it; updatePanel?.invoke() }
+        }
+    }
     private var closing: View? = null
     private val preferences = context.getSharedPreferences("quicktext_overlay", Context.MODE_PRIVATE)
     private var leftEdge = preferences.getBoolean("left_edge", false)
@@ -32,6 +62,11 @@ class OverlayController(private val context: Context) {
     private var handleParams: WindowManager.LayoutParams? = null
     private val handler = Handler(Looper.getMainLooper())
     private var longPress: Runnable? = null
+    private class Reveal {
+        var progress = 0f
+        var released = false
+        var render: (() -> Unit)? = null
+    }
     private fun screenSize(): Pair<Int, Int> {
         val size = android.graphics.Point()
         @Suppress("DEPRECATION")
@@ -70,15 +105,21 @@ class OverlayController(private val context: Context) {
         }
         var downX = 0f; var downY = 0f
         var originX = 0; var originY = 0
-        var dragging = false; var moved = false
+        var dragging = false; var moved = false; var swiped = false
+        var reveal: Reveal? = null
+        var stateDirection = 0
         val slop = ViewConfiguration.get(context).scaledTouchSlop
+        fun isSwipe(dx: Float, dy: Float): Boolean {
+            val outward = if (leftEdge) dx < 0 else dx > 0
+            return abs(dx) >= dp(if (outward) 8 else 24) && abs(dx) > abs(dy) * 1.2f
+        }
         view.setOnTouchListener { _, event ->
             val p = handleParams ?: return@setOnTouchListener false
             val (width, height) = screenSize()
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = event.rawX; downY = event.rawY; originX = p.x; originY = p.y
-                    dragging = false; moved = false
+                    dragging = false; moved = false; swiped = false; reveal = null
                     longPress = Runnable {
                         hidePanel(true)
                         dragging = true
@@ -94,6 +135,23 @@ class OverlayController(private val context: Context) {
                         p.x = (originX+dx).toInt().coerceIn(0, (width-p.width).coerceAtLeast(0))
                         p.y = (originY+dy).toInt().coerceIn(dp(32), (height-p.height-dp(32)).coerceAtLeast(dp(32)))
                         wm.updateViewLayout(view, p)
+                    } else if (!swiped && abs(dx) >= dp(2) && abs(dx) > abs(dy) * 1.2f) {
+                        longPress?.let { handler.removeCallbacks(it) }
+                        longPress = null
+                        swiped = true
+                        val outward = if (leftEdge) dx < 0 else dx > 0
+                        val direction = if (dx < 0) -1 else 1
+                        reveal = Reveal().also { state ->
+                            state.progress = revealProgress(dx, outward)
+                            stateDirection = direction
+                            openPanel("全部", state)
+                        }
+                    } else if (swiped) {
+                        reveal?.let { state ->
+                            val outward = if (leftEdge) stateDirection < 0 else stateDirection > 0
+                            state.progress = revealProgress((dx * stateDirection).coerceAtLeast(0f), outward)
+                            state.render?.invoke()
+                        }
                     }
                     true
                 }
@@ -101,16 +159,25 @@ class OverlayController(private val context: Context) {
                     longPress?.let { handler.removeCallbacks(it) }; longPress = null
                     view.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
                     val dx = event.rawX-downX; val dy = event.rawY-downY
-                    if (dragging) {
+                    if (dragging && event.actionMasked == MotionEvent.ACTION_UP) {
+                        p.x = (originX + dx).toInt().coerceIn(0, (width - p.width).coerceAtLeast(0))
+                        p.y = (originY + dy).toInt().coerceIn(dp(32), (height - p.height - dp(32)).coerceAtLeast(dp(32)))
                         leftEdge = p.x + p.width/2 < width/2
                         heightRatio = (p.y.toFloat()/(height-p.height).coerceAtLeast(1)).coerceIn(0f,1f)
                         preferences.edit().putBoolean("left_edge",leftEdge).putFloat("height_ratio",heightRatio).apply()
                         positionHandle()
+                    } else if (dragging) {
+                        positionHandle()
+                    } else if (swiped) {
+                        val state = reveal
+                        reveal = null
+                        if (state != null && event.actionMasked == MotionEvent.ACTION_UP &&
+                            dx * stateDirection > 0 && isSwipe(dx, dy)) {
+                            state.released = true
+                            state.render?.invoke()
+                        } else hidePanel()
                     } else if (event.actionMasked == MotionEvent.ACTION_UP) {
-                        val outward = if (leftEdge) dx < 0 else dx > 0
-                        // 向外可滑距离很短，使用较小阈值；普通向内滑动需要 24dp。
-                        val threshold = if (outward) dp(8) else dp(24)
-                        if (abs(dx)>=threshold && abs(dx)>abs(dy)*1.2f) showPanel()
+                        if (isSwipe(dx, dy)) showPanel()
                         else if (!moved) view.performClick()
                     }
                     dragging = false
@@ -128,13 +195,37 @@ class OverlayController(private val context: Context) {
     }
     private fun remove(view: View?) { if (view?.isAttachedToWindow == true) wm.removeView(view) }
     fun hideHandle() { longPress?.let { handler.removeCallbacks(it) }; longPress = null; remove(handle); handle = null; handleParams = null; ServiceRuntime.handle(false) }
-    fun showPanel(category: String = "全部") {
+    private fun revealProgress(distance: Float, outward: Boolean): Float =
+        (abs(distance) / dp(if (outward) 14 else 120)).coerceIn(0f, 1f)
+
+    fun recheckFocus() {
+        val current = panel ?: return
+        if (searchActive || filling?.isActive == true) return
+        focusCheck?.cancel()
+        focusCheck = scope.launch {
+            delay(130)
+            targetCapture?.join()
+            val service = QuickTextAccessibilityService.instance ?: return@launch
+            if (panel === current && !searchActive && filling?.isActive != true && !service.panelTargetStillFocused() && panel === current && !searchActive) hidePanel()
+        }
+    }
+
+    fun showPanel(category: String = "全部") = openPanel(category, null)
+
+    private fun openPanel(category: String, reveal: Reveal?) {
         hidePanel(true)
         opening = scope.launch {
             val service = QuickTextAccessibilityService.instance ?: return@launch
-            service.captureTarget()
+            val capture = scope.async { service.captureTarget() }
+            targetCapture = capture
             val color = palette()
-            val frame = FrameLayout(context).apply { setPadding(dp(10),dp(10),dp(10),dp(10)); clipChildren = false; clipToPadding = false }
+            val edge = if (leftEdge) -1 else 1
+            val frame = DismissiblePanel(context, edge).apply {
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                clipChildren = false
+                clipToPadding = false
+                onDismiss = { hidePanel() }
+            }
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL; setPadding(dp(12),dp(8),dp(12),dp(8))
                 background = rounded(color.surface,22,color.stroke)
@@ -142,26 +233,35 @@ class OverlayController(private val context: Context) {
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             }
             frame.addView(card,FrameLayout.LayoutParams(-1,-2))
-            val header = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
-            header.addView(text("Q",17,color.accent,true).apply {
-                gravity = Gravity.CENTER; background = rounded(color.tint,12)
-            },LinearLayout.LayoutParams(dp(32),dp(32)).apply { marginEnd=dp(10) })
-            header.addView(LinearLayout(context).apply {
-                orientation=LinearLayout.VERTICAL
-                addView(text("QuickText",16,color.text,true))
-                addView(text("快捷填充",11,color.muted).apply { setPadding(0,dp(2),0,0) })
-            },LinearLayout.LayoutParams(0,-2,1f))
-            header.addView(ImageButton(context).apply {
-                setImageResource(com.quicktext.R.drawable.ic_panel_close)
-                imageTintList=android.content.res.ColorStateList.valueOf(color.muted)
-                background=ripple(color.row,22,color.accent)
-                setPadding(dp(13),dp(13),dp(13),dp(13))
-                contentDescription="关闭面板"
-                setOnClickListener { hidePanel() }
-            },LinearLayout.LayoutParams(dp(44),dp(44)))
-            card.addView(header)
+            val search = EditText(context).apply {
+                hint = "搜索常用语"
+                contentDescription = "搜索常用语"
+                setTextColor(color.text)
+                setHintTextColor(color.muted)
+                textSize = 14f
+                setSingleLine(true)
+                imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH or
+                    android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                background = rounded(color.row, 14)
+                setPadding(dp(14), 0, dp(14), 0)
+                isFocusable = false
+                isClickable = true
+            }
+            card.addView(search, LinearLayout.LayoutParams(-1, dp(44)))
             val filters=LinearLayout(context).apply { setPadding(0,dp(10),0,dp(10)); gravity=Gravity.CENTER_VERTICAL }
-            card.addView(filters)
+            val categoryScroll = object : HorizontalScrollView(context) {
+                override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                    if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    return super.dispatchTouchEvent(event)
+                }
+            }.apply {
+                isHorizontalScrollBarEnabled = true
+                addView(filters)
+            }
+            frame.categoryStrip = categoryScroll
+            card.addView(categoryScroll, LinearLayout.LayoutParams(-1, -2))
             val rows=LinearLayout(context).apply { orientation=LinearLayout.VERTICAL }
             val scroll=ScrollView(context).apply { isFillViewport=false; isVerticalScrollBarEnabled=false; addView(rows) }
             card.addView(scroll,LinearLayout.LayoutParams(-1,dp(56)))
@@ -172,31 +272,56 @@ class OverlayController(private val context: Context) {
             footer.addView(count,LinearLayout.LayoutParams(0,-2,1f))
             footer.addView(text("点选即填入",11,color.muted))
             card.addView(footer)
-            var ready=false
             fun message(value:String,error:Boolean=false) {
                 status.text=value;status.setTextColor(if(error)color.error else color.muted);status.visibility=View.VISIBLE
             }
-            fun load(selected:String) {
-                listJob?.cancel()
-                filters.removeAllViews()
-                (listOf("全部","收藏")+if(selected!="全部" && selected!="收藏")listOf(selected) else emptyList()).forEach { name ->
-                    filters.addView(text(name,12,if(name==selected)color.accent else color.muted,name==selected).apply {
-                        gravity=Gravity.CENTER;setPadding(dp(12),0,dp(12),0)
-                        background=ripple(if(name==selected)color.tint else Color.TRANSPARENT,16,color.accent)
-                        contentDescription="筛选$name";setOnClickListener { load(name) }
-                    },LinearLayout.LayoutParams(-2,dp(36)).apply { marginEnd=dp(6) })
-                }
-                listJob=scope.launch {
-                    try {
-                        val phrases=QuickTextDatabase.get(context).phraseDao().observe("",selected).first()
-                        if(panel!==frame)return@launch
+            var activeCategory = if (!ClipboardHistoryFeature.enabled && category == PhraseDao.CLIPBOARD) "全部" else category
+            var renderedFilters: Pair<List<String>, String>? = null
+            fun load(selected: String) {
+                        if (panel !== frame) return
+                        activeCategory = selected
+                        val categories = cachedCategories
+                        val query = search.text.toString().trim()
+                        val source = if (selected == PhraseDao.CLIPBOARD) cachedClips else cachedPhrases
+                        val phrases = source.filter {
+                            (selected == "全部" || selected == PhraseDao.CLIPBOARD ||
+                                (selected == "收藏" && it.favorite) || it.category == selected) &&
+                                (query.isEmpty() || it.title.contains(query, ignoreCase = true) || it.content.contains(query, ignoreCase = true))
+                        }
+                        if (renderedFilters != categories to selected) {
+                        renderedFilters = categories to selected
+                        filters.removeAllViews()
+                        var selectedChip: View? = null
+                        val builtIn = if (ClipboardHistoryFeature.enabled) listOf("全部", "收藏", PhraseDao.CLIPBOARD) else listOf("全部", "收藏")
+                        (builtIn + categories + selected).distinct().forEach { name ->
+                            val label = if (name == PhraseDao.CLIPBOARD) "剪贴板" else if (ClipboardHistoryFeature.enabled && name == "剪贴板") "剪贴板（自定义）" else name
+                            val chip = text(label, 12, if (name == selected) color.accent else color.muted, name == selected).apply {
+                                gravity = Gravity.CENTER
+                                setPadding(dp(12), 0, dp(12), 0)
+                                maxWidth = dp(160)
+                                maxLines = 1
+                                ellipsize = android.text.TextUtils.TruncateAt.END
+                                background = ripple(if (name == selected) color.tint else Color.TRANSPARENT, 16, color.accent)
+                                contentDescription = "筛选$label"
+                                isSelected = name == selected
+                                setOnClickListener { load(name) }
+                            }
+                            filters.addView(chip, LinearLayout.LayoutParams(-2, dp(36)).apply { marginEnd = dp(6) })
+                            if (name == selected) selectedChip = chip
+                        }
+                        categoryScroll.post {
+                            selectedChip?.let { chip ->
+                                if (chip.left < categoryScroll.scrollX || chip.right > categoryScroll.scrollX + categoryScroll.width)
+                                    categoryScroll.scrollTo(chip.left, 0)
+                            }
+                        }
+                        }
                         rows.removeAllViews();status.visibility=View.GONE
                         count.text="${phrases.size} 条常用语"
                         scroll.layoutParams=scroll.layoutParams.apply { height=dp(if(phrases.isEmpty())96 else minOf(4,phrases.size)*56) }
                         if(phrases.isEmpty()) rows.addView(LinearLayout(context).apply {
                             orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER;setPadding(0,dp(16),0,dp(16))
-                            addView(text("还没有常用语",14,color.text,true))
-                            addView(text("在主界面添加后，即可在这里使用",11,color.muted).apply { setPadding(0,dp(6),0,0) })
+                            addView(text(if (query.isNotEmpty()) "未找到匹配常用语" else if (selected == PhraseDao.CLIPBOARD) "暂无剪贴板记录" else "还没有常用语",14,color.text,true))
                         },LinearLayout.LayoutParams(-1,dp(96)))
                         phrases.forEach { phrase ->
                             val row=LinearLayout(context).apply {
@@ -213,10 +338,15 @@ class OverlayController(private val context: Context) {
                                 importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
                             },LinearLayout.LayoutParams(dp(16),dp(16)).apply { marginStart=dp(8) })
                             row.setOnClickListener {
-                                if(!ready || panel!==frame || filling?.isActive==true)return@setOnClickListener
+                                if(panel!==frame || filling?.isActive==true)return@setOnClickListener
+                                endSearch?.invoke()
                                 message("正在填充…")
                                 filling=scope.launch {
-                                    val success=try { service.fill(phrase.content) }
+                                    val success=try {
+                                        capture.await()
+                                        if (panel !== frame) return@launch
+                                        service.fill(phrase.content)
+                                    }
                                         catch(e:CancellationException){throw e}
                                         catch(e:Exception){if(panel===frame)message("服务暂不可用，请重试",true);return@launch}
                                     if(panel!==frame)return@launch
@@ -225,29 +355,249 @@ class OverlayController(private val context: Context) {
                             }
                             rows.addView(row,LinearLayout.LayoutParams(-1,dp(50)).apply { bottomMargin=dp(6) })
                         }
-                    }catch(e:CancellationException){throw e}
-                    catch(e:Exception){if(panel===frame)message("暂时无法读取常用语",true)}
-                }
             }
             panel = frame
             val (width, height) = screenSize()
-            wm.addView(frame, params(minOf(dp(280), width-dp(40)), -2).apply {
+            val anchor = handle?.takeIf { it.isAttachedToWindow }?.let { bar ->
+                val location = IntArray(2)
+                bar.getLocationOnScreen(location)
+                location[1] + bar.height / 2
+            } ?: (heightRatio * height).toInt()
+            val layout = params(minOf(dp(280), width-dp(40)), -2).apply {
                 gravity = Gravity.TOP or Gravity.LEFT
-                x = if (leftEdge) dp(18) else (width - this.width - dp(18)).coerceAtLeast(0)
-                y = ((handleParams?.y ?: (heightRatio*height).toInt()) - dp(100)).coerceIn(dp(24), (height-dp(370)).coerceAtLeast(dp(24)))
-            })
-            load(category)
-            card.alpha=0f;card.scaleX=.88f;card.scaleY=.92f
-            card.translationX=if(leftEdge)-dp(24).toFloat() else dp(24).toFloat()
+                flags = flags or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    fitInsetsTypes = android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout()
+                }
+                // 起滑就确定纵向锚点。分类和词条异步加载会改变高度，但不能拉动面板。
+                y = (anchor - dp(120)).coerceIn(dp(24), (height - dp(390)).coerceAtLeast(dp(24)))
+            }
+            val gutter = (handleParams?.width ?: dp(24)) + dp(2)
+            val restX = if (leftEdge) gutter else (width - layout.width - gutter).coerceAtLeast(0)
+            frame.hiddenX = if (leftEdge) -layout.width else width
+            fun revealAt(progress: Float) {
+                layout.x = (frame.hiddenX + (restX - frame.hiddenX) * progress).toInt()
+                card.alpha = .7f + .3f * progress
+            }
+            revealAt(reveal?.progress ?: 0f)
+            frame.onOutside = { event ->
+                val bar = handle
+                val location = IntArray(2)
+                bar?.getLocationOnScreen(location)
+                val onBar = bar != null && event.rawX >= location[0] && event.rawX < location[0] + bar.width &&
+                    event.rawY >= location[1] && event.rawY < location[1] + bar.height
+                if (!onBar && panel === frame) hidePanel()
+            }
+            fun settle() {
+                frame.animateWindow(wm, restX, 160, 1f) {
+                    if (panel === frame) {
+                        layout.flags = (layout.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()) or
+                            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+                        wm.updateViewLayout(frame, layout)
+                        card.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                    }
+                }
+            }
+            frame.onSlide = { distance ->
+                layout.x = if (leftEdge) (restX - distance).coerceAtLeast(frame.hiddenX)
+                           else (restX + distance).coerceAtMost(frame.hiddenX)
+                wm.updateViewLayout(frame, layout)
+            }
+            frame.onRestore = { settle() }
+            frame.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+                val measuredHeight = bottom - top
+                if (panel !== frame || measuredHeight <= 0 || measuredHeight == oldBottom - oldTop)
+                    return@addOnLayoutChangeListener
+                val location = IntArray(2)
+                frame.getLocationOnScreen(location)
+                val windowOrigin = location[1] - layout.y
+                val minTop = maxOf(dp(24), windowOrigin)
+                // 输入法的无障碍窗口可以覆盖远大于实际键盘的区域。
+                // 贴条展开只按屏幕安全边界限位，避免被浮动输入法拉到屏幕顶部。
+                val desiredTop = location[1]
+                    .coerceIn(minTop, (height - dp(24) - measuredHeight).coerceAtLeast(minTop))
+                val nextY = desiredTop - windowOrigin
+                if (layout.y != nextY) {
+                    layout.y = nextY
+                    wm.updateViewLayout(frame, layout)
+                }
+            }
+            wm.addView(frame, layout)
+            val keyboard = context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+            endSearch = {
+                if (searchActive) {
+                    searchActive = false
+                    keyboard.hideSoftInputFromWindow(search.windowToken, 0)
+                    search.clearFocus()
+                    search.isFocusable = false
+                    layout.flags = layout.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    if (frame.isAttachedToWindow) wm.updateViewLayout(frame, layout)
+                }
+            }
+            search.setOnClickListener {
+                if (!searchActive) scope.launch {
+                    capture.await()
+                    if (panel !== frame || searchActive) return@launch
+                    focusCheck?.cancel()
+                    searchActive = true
+                    layout.flags = layout.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+                    wm.updateViewLayout(frame, layout)
+                    search.isFocusableInTouchMode = true
+                    search.requestFocus()
+                }
+            }
+            search.onFocusChangeListener = View.OnFocusChangeListener { _, focused ->
+                if (focused) search.post { if (panel === frame && searchActive) keyboard.showSoftInput(search, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT) }
+            }
+            search.setOnEditorActionListener { _, _, _ -> endSearch?.invoke(); true }
+            search.doAfterTextChanged { load(activeCategory) }
+            updatePanel = { load(activeCategory) }
+            load(activeCategory)
             card.post {
                 if(panel!==frame)return@post
-                card.pivotX=if(leftEdge)0f else card.width.toFloat();card.pivotY=dp(42).toFloat()
-                card.animate().alpha(1f).scaleX(1f).scaleY(1f).translationX(0f)
-                    .setDuration(220).setInterpolator(android.view.animation.PathInterpolator(.2f,0f,0f,1f))
-                    .withEndAction { if(panel===frame){ready=true;card.importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_AUTO} }.start()
+                if (reveal == null) settle() else {
+                    reveal.render = render@{
+                        if (panel !== frame) return@render
+                        revealAt(reveal.progress)
+                        wm.updateViewLayout(frame, layout)
+                        if (reveal.released) {
+                            reveal.render = null
+                            settle()
+                        }
+                    }
+                    val render = reveal.render
+                    // 快速滑动可能在窗口完成布局前就已松手。
+                    render?.invoke()
+                }
             }
         }
     }
+    private class DismissiblePanel(context: Context, private val edge: Int) : FrameLayout(context) {
+        var onDismiss: (() -> Unit)? = null
+        var onOutside: ((MotionEvent) -> Unit)? = null
+        var onSlide: ((Int) -> Unit)? = null
+        var onRestore: (() -> Unit)? = null
+        var hiddenX = 0
+        private var motion: ValueAnimator? = null
+        var categoryStrip: View? = null
+        private val config = ViewConfiguration.get(context)
+        private val density = resources.displayMetrics.density
+        private var tracker: VelocityTracker? = null
+        private var downX = 0f
+        private var downY = 0f
+        private var eligible = false
+        private var dragging = false
+
+        fun stopMotion() {
+            motion?.removeAllListeners()
+            motion?.cancel()
+            motion = null
+        }
+
+        fun animateWindow(wm: WindowManager, targetX: Int, time: Long, targetAlpha: Float, onEnd: () -> Unit) {
+            stopMotion()
+            val position = layoutParams as WindowManager.LayoutParams
+            val startX = position.x
+            val card = getChildAt(0)
+            val startAlpha = card.alpha
+            motion = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = time
+                interpolator = android.view.animation.PathInterpolator(.2f, 0f, 0f, 1f)
+                addUpdateListener { animator ->
+                    val progress = animator.animatedValue as Float
+                    position.x = (startX + (targetX - startX) * progress).toInt()
+                    card.alpha = startAlpha + (targetAlpha - startAlpha) * progress
+                    if (isAttachedToWindow) wm.updateViewLayout(this@DismissiblePanel, position)
+                }
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                        motion = null
+                        onEnd()
+                    }
+                })
+                start()
+            }
+        }
+
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+            if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                onOutside?.invoke(event)
+                return false
+            }
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                tracker?.recycle()
+                tracker = VelocityTracker.obtain()
+                downX = event.rawX
+                downY = event.rawY
+                dragging = false
+                eligible = categoryStrip?.let {
+                    val location = IntArray(2)
+                    it.getLocationOnScreen(location)
+                    downX < location[0] || downX >= location[0] + it.width ||
+                        downY < location[1] || downY >= location[1] + it.height
+                } ?: true
+            }
+            tracker?.let { tracker ->
+                val sample = MotionEvent.obtain(event)
+                sample.offsetLocation(event.rawX - event.x, event.rawY - event.y)
+                tracker.addMovement(sample)
+                sample.recycle()
+            }
+            val handled = super.dispatchTouchEvent(event)
+            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                tracker?.recycle()
+                tracker = null
+            }
+            return handled
+        }
+
+        private fun startDrag(event: MotionEvent): Boolean {
+            val distance = (event.rawX - downX) * edge
+            if (!eligible || distance <= config.scaledTouchSlop ||
+                distance <= abs(event.rawY - downY) * 1.25f) return false
+            dragging = true
+            stopMotion()
+            moveCard(distance)
+            return true
+        }
+
+        private fun moveCard(distance: Float) {
+            val card = getChildAt(0)
+            val travel = distance.coerceAtLeast(0f)
+            onSlide?.invoke(travel.toInt())
+            card.alpha = 1f - .3f * (travel / card.width.coerceAtLeast(1)).coerceAtMost(1f)
+        }
+
+        override fun onInterceptTouchEvent(event: MotionEvent): Boolean =
+            event.actionMasked == MotionEvent.ACTION_MOVE && (dragging || startDrag(event))
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (!eligible) return false
+            val distance = (event.rawX - downX) * edge
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE -> if (dragging || startDrag(event)) moveCard(distance)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (dragging) {
+                    val card = getChildAt(0)
+                    tracker?.computeCurrentVelocity(1000)
+                    val duration = (event.eventTime - event.downTime).coerceAtLeast(1)
+                    val releaseSpeed = (tracker?.xVelocity ?: 0f) * edge
+                    val shortSwipeSpeed = if (duration <= 150) distance * 1000 / duration else 0f
+                    val fling = maxOf(releaseSpeed, shortSwipeSpeed) >= 650 * density
+                    val enough = distance >= minOf(72 * density, card.width * .35f)
+                    if (event.actionMasked == MotionEvent.ACTION_UP && (enough || fling && distance >= 12 * density)) {
+                        onDismiss?.invoke()
+                    } else {
+                        onRestore?.invoke()
+                    }
+                    dragging = false
+                }
+            }
+            return true
+        }
+    }
+
     private data class Colors(val surface:Int,val text:Int,val muted:Int,val accent:Int,val tint:Int,val row:Int,val stroke:Int,val error:Int)
     private fun palette():Colors {
         val dark=context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK==Configuration.UI_MODE_NIGHT_YES
@@ -264,18 +614,27 @@ class OverlayController(private val context: Context) {
         if(bold)typeface=android.graphics.Typeface.create("sans-serif-medium",android.graphics.Typeface.NORMAL)
     }
     fun hidePanel(immediate:Boolean=false) {
-        opening?.cancel();opening=null;listJob?.cancel();listJob=null
-        closing?.let{val content=(it as? FrameLayout)?.getChildAt(0)?:it;content.animate().withEndAction(null).cancel();remove(it)};closing=null
+        focusCheck?.cancel(); focusCheck = null
+        targetCapture?.cancel(); targetCapture = null
+        opening?.cancel();opening=null
+        updatePanel = null
+        endSearch?.invoke(); endSearch = null
+        closing?.let { (it as? DismissiblePanel)?.stopMotion(); remove(it) }; closing=null
         val current=panel?:return;panel=null
         val card=(current as? FrameLayout)?.getChildAt(0)?:current
-        card.animate().withEndAction(null).cancel()
+        val sliding = current as DismissiblePanel
+        sliding.stopMotion()
         card.importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         if(immediate){remove(current);return}
+        // 退场动画只负责显示，立即释放触摸给白条和底层应用。
+        val layout = current.layoutParams as WindowManager.LayoutParams
+        layout.flags = layout.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        wm.updateViewLayout(current, layout)
         closing=current
-        card.animate().alpha(0f).scaleX(.92f).scaleY(.94f)
-            .translationX(if(leftEdge)-dp(16).toFloat() else dp(16).toFloat())
-            .setDuration(160).setInterpolator(android.view.animation.AccelerateInterpolator())
-            .withEndAction{remove(current);if(closing===current)closing=null}.start()
+        sliding.animateWindow(wm, sliding.hiddenX, 160, 0f) {
+            remove(current)
+            if (closing === current) closing = null
+        }
     }
     fun toggle() { if (panel != null || opening?.isActive == true) hidePanel() else showPanel() }
     fun removeAll() { hidePanel(true); hideHandle(); scope.cancel() }

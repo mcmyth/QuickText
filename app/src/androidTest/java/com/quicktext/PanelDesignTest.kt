@@ -36,6 +36,13 @@ class PanelDesignTest {
         ui.dropShellPermissionIdentity();waitFor{QuickTextAccessibilityService.instance!=null}
         val dao=QuickTextDatabase.get(inst.targetContext).phraseDao()
         val samples=listOf("收到，稍后回复","产品报价","确认收货信息","感谢您的支持").mapIndexed{i,title->Phrase(title,"$title：这是演示内容。","界面预览",i==0).also{it.id=dao.insert(it)}}
+        val clip = Phrase("剪贴板测试词条", "剪贴板测试内容", PhraseDao.CLIPBOARD, false).also { it.id = dao.insert(it) }
+        val overflow = (1..8).map { index ->
+            Phrase("分类测试 $index", "测试", "滚动测试分类 $index", false).also {
+                it.sortOrder = Long.MAX_VALUE
+                it.id = dao.insert(it)
+            }
+        }
         val activity=inst.startActivitySync(Intent(inst.targetContext,FillTestActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as FillTestActivity
         try{
             shell("cmd uimode night no");SystemClock.sleep(500)
@@ -49,28 +56,99 @@ class PanelDesignTest {
             assertTrue("展开有中间动画帧",enterSamples.any{it>0f && it<1f})
             assertEquals(1f,enterSamples.last(),.01f)
             android.util.Log.i("QTPanelMotion","enter alpha=$enterSamples")
-            waitFor{node("关闭面板")!=null && node("产品报价")!=null}
+            waitFor{node("搜索常用语")!=null && node("产品报价")!=null}
             SystemClock.sleep(300)
             ui.takeScreenshot()!!.let{image->java.io.File(inst.targetContext.cacheDir,"panel-light.png").outputStream().use{image.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};image.recycle()}
             tap("筛选收藏");waitFor{node("收到，稍后回复")!=null && node("产品报价")==null}
+            SystemClock.sleep(250)
+            if (ClipboardHistoryFeature.enabled) {
+                tap("筛选剪贴板");waitFor{node("剪贴板测试词条") != null && node("产品报价") == null}
+            } else {
+                assertNull(node("筛选剪贴板"))
+                assertNull(node("剪贴板测试词条"))
+            }
+            SystemClock.sleep(250)
             tap("筛选全部");waitFor{node("产品报价")!=null}
-            tap("关闭面板")
+            waitFor { node("筛选界面预览") != null }
+            val card = frame!!.getChildAt(0) as android.widget.LinearLayout
+            val strip = card.getChildAt(1) as android.widget.HorizontalScrollView
+            val stripLocation = IntArray(2)
+            fun swipeCategories(left: Boolean) {
+                inst.waitForIdleSync()
+                SystemClock.sleep(180)
+                inst.runOnMainSync { strip.getLocationOnScreen(stripLocation) }
+                val down = SystemClock.uptimeMillis()
+                // 从可点击的分类标签开始，避开边缘和标签间的空隙。
+                val start = if (left) {
+                    val chip = android.graphics.Rect()
+                    node("筛选界面预览")?.getBoundsInScreen(chip)
+                    if (chip.isEmpty) .7f else ((chip.exactCenterX() - stripLocation[0]) / strip.width).coerceIn(.4f, .85f)
+                } else .22f
+                val end = if (left) .08f else .88f
+                for (step in 0..9) {
+                    val x = stripLocation[0] + strip.width * (start + (end - start) * step / 9)
+                    val event = android.view.MotionEvent.obtain(down, SystemClock.uptimeMillis(),
+                        when (step) { 0 -> 0; 9 -> 1; else -> 2 }, x, stripLocation[1] + strip.height / 2f, 0)
+                    event.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+                    assertTrue(ui.injectInputEvent(event, true))
+                    event.recycle()
+                    SystemClock.sleep(20)
+                }
+            }
+            swipeCategories(left = true)
+            var offset = 0
+            var geometry = ""
+            inst.runOnMainSync {
+                offset = strip.scrollX
+                geometry = "location=${stripLocation.toList()} size=${strip.width}x${strip.height} content=${strip.getChildAt(0).width}"
+            }
+            assertTrue("分类未滚动: $geometry offset=$offset", offset > 0)
+            assertNotNull("左滑分类不会关闭面板", node("搜索常用语"))
+            swipeCategories(left = false)
+            assertNotNull("右滑分类不会关闭面板", node("搜索常用语"))
+            tap("QuickText 入口")
             val exitSamples=mutableListOf<Float>()
             repeat(12){inst.runOnMainSync{exitSamples.add(animatedCard.alpha)};SystemClock.sleep(16)}
             assertTrue("收起有中间动画帧",exitSamples.any{it>0f && it<1f})
             assertEquals(0f,exitSamples.last(),.01f)
             android.util.Log.i("QTPanelMotion","exit alpha=$exitSamples")
-            waitFor{node("关闭面板")==null};SystemClock.sleep(100)
+            waitFor{node("搜索常用语")==null};SystemClock.sleep(100)
             // 反复开关，覆盖旧退出动画尚未结束时再次打开的情况。
-            repeat(3){inst.runOnMainSync{QuickTextAccessibilityService.overlay!!.showPanel()};waitFor{node("关闭面板")!=null};tap("关闭面板")}
+            repeat(3){inst.runOnMainSync{QuickTextAccessibilityService.overlay!!.showPanel()};waitFor{node("搜索常用语")!=null};tap("QuickText 入口")}
+            for (fling in listOf(false, true)) {
+                inst.runOnMainSync { QuickTextAccessibilityService.overlay!!.showPanel() }
+                waitFor { node("搜索常用语") != null }
+                val title = android.graphics.Rect().also { node("搜索常用语")!!.getBoundsInScreen(it) }
+                val startX = title.exactCenterX()
+                val y = title.exactCenterY()
+                val density = inst.targetContext.resources.displayMetrics.density
+                val left = inst.targetContext.getSharedPreferences("quicktext_overlay", 0).getBoolean("left_edge", false)
+                val distance = (if (left) -1 else 1) * density * if (fling) 48 else 95
+                val down = SystemClock.uptimeMillis()
+                var eventIndex = 0
+                fun send(action: Int, x: Float) {
+                    val eventTime = if (fling) down + eventIndex++ * 7 else SystemClock.uptimeMillis()
+                    val event = android.view.MotionEvent.obtain(down, eventTime, action, x, y, 0)
+                    event.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+                    assertTrue(ui.injectInputEvent(event, true))
+                    event.recycle()
+                }
+                send(0, startX)
+                for (step in 1..6) {
+                    send(2, startX + distance * step / 6)
+                    if (!fling) SystemClock.sleep(35)
+                }
+                send(1, startX + distance)
+                waitFor { node("搜索常用语") == null }
+            }
             shell("cmd uimode night yes");SystemClock.sleep(600)
             inst.runOnMainSync{QuickTextAccessibilityService.overlay!!.showPanel()}
-            waitFor{node("关闭面板")!=null && node("产品报价")!=null};SystemClock.sleep(300)
+            waitFor{node("搜索常用语")!=null && node("产品报价")!=null};SystemClock.sleep(300)
             ui.takeScreenshot()!!.let{image->java.io.File(inst.targetContext.cacheDir,"panel-dark.png").outputStream().use{image.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};image.recycle()}
-            tap("关闭面板");waitFor{node("关闭面板")==null}
+            tap("QuickText 入口");waitFor{node("搜索常用语")==null}
         }finally{
             inst.runOnMainSync{QuickTextAccessibilityService.overlay?.hidePanel(true);activity.finish()}
-            samples.forEach{dao.delete(it)};shell("cmd uimode night $night")
+            (samples + overflow + clip).forEach{dao.delete(it)};shell("cmd uimode night $night")
         }
     }
 }

@@ -60,7 +60,10 @@ class HandleGestureTest {
             waitFor{ServiceRuntime.state.value.connected && node("已启用无障碍")!=null}
             val activity=inst.startActivitySync(Intent(inst.targetContext,FillTestActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as FillTestActivity
             inst.runOnMainSync{activity.editor.requestFocus()}
-            val size=Rect();ui.windows.first{it.root?.packageName?.toString()=="com.quicktext" && it.type==1}.getBoundsInScreen(size)
+            val displaySize = android.graphics.Point()
+            @Suppress("DEPRECATION")
+            activity.windowManager.defaultDisplay.getRealSize(displaySize)
+            val size = Rect(0, 0, displaySize.x, displaySize.y)
             var bar=bounds("QuickText 入口")
             gesture(bar.exactCenterX(),bar.exactCenterY(),size.left+bar.width()/2f,size.top+size.height()*.35f,true)
             waitFor{bounds("QuickText 入口").left<=size.left+5}
@@ -68,17 +71,49 @@ class HandleGestureTest {
             bar=bounds("QuickText 入口")
             // 左边缘向外滑出，仍然可以唤出面板。
             gesture(bar.exactCenterX(),bar.exactCenterY(),1f,bar.exactCenterY())
-            waitFor{node("关闭面板")!=null};inst.runOnMainSync{assertTrue(activity.editor.hasFocus())};tap("关闭面板")
+            waitFor{node("搜索常用语")!=null};inst.runOnMainSync{assertTrue(activity.editor.hasFocus())};tap("QuickText 入口")
             bar=bounds("QuickText 入口")
             gesture(bar.exactCenterX(),bar.exactCenterY(),size.right-bar.width()/2f,size.top+size.height()*.55f,true)
             waitFor{bounds("QuickText 入口").right>=size.right-5}
             assertFalse(inst.targetContext.getSharedPreferences("quicktext_overlay",0).getBoolean("left_edge",true))
             bar=bounds("QuickText 入口")
-            gesture(bar.exactCenterX(),bar.exactCenterY(),bar.exactCenterX()-bar.width()*3,bar.exactCenterY())
-            waitFor{node("关闭面板")!=null};tap("关闭面板")
+            val down = SystemClock.uptimeMillis()
+            val x = bar.exactCenterX()
+            val y = bar.exactCenterY()
+            val panelField = com.quicktext.overlay.OverlayController::class.java.getDeclaredField("panel").apply { isAccessible = true }
+            fun panelY(): Int {
+                var result = 0
+                inst.runOnMainSync {
+                    val frame = panelField.get(QuickTextAccessibilityService.overlay) as android.widget.FrameLayout
+                    result = (frame.layoutParams as android.view.WindowManager.LayoutParams).y
+                }
+                return result
+            }
+            fun previewX(): Float? {
+                var result: Float? = null
+                inst.runOnMainSync {
+                    val frame = panelField.get(QuickTextAccessibilityService.overlay) as? android.widget.FrameLayout
+                    val card = frame?.getChildAt(0)
+                    if (card != null && card.width > 0 && card.alpha > 0f) {
+                        result = (frame.layoutParams as android.view.WindowManager.LayoutParams).x.toFloat()
+                    }
+                }
+                return result
+            }
+            send(MotionEvent.ACTION_DOWN, x, y, down)
+            send(MotionEvent.ACTION_MOVE, x - bar.width() / 3f, y, down)
+            waitFor { (previewX() ?: 0f) > 0f }
+            val startOffset = checkNotNull(previewX())
+            val startY = panelY()
+            send(MotionEvent.ACTION_MOVE, x - bar.width(), y, down)
+            waitFor { (previewX() ?: startOffset) < startOffset }
+            send(MotionEvent.ACTION_UP, x - bar.width() * 2, y, down)
+            waitFor{node("搜索常用语")!=null}
+            assertEquals("面板从跟手到落位不应改变高度坐标", startY, panelY())
+            tap("QuickText 入口")
             bar=bounds("QuickText 入口")
             gesture(bar.exactCenterX(),bar.exactCenterY(),size.right-1f,bar.exactCenterY())
-            waitFor{node("关闭面板")!=null};tap("关闭面板")
+            waitFor{node("搜索常用语")!=null};tap("QuickText 入口")
             val saved=bounds("QuickText 入口")
             // 新建控制器模拟服务重连，验证持久化位置恢复。
             inst.runOnMainSync{

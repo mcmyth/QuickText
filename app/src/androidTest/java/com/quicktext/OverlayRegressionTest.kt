@@ -67,28 +67,66 @@ class OverlayRegressionTest {
             waitFor { ui.windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
             SystemClock.sleep(500)
             inst.runOnMainSync { QuickTextAccessibilityService.overlay!!.showPanel("回归测试") }
-            tap("关闭面板")
-            waitFor { locate("关闭面板") == null }
+            tap("QuickText 入口")
+            waitFor { locate("搜索常用语") == null }
             inst.runOnMainSync { QuickTextAccessibilityService.overlay!!.showPanel("回归测试") }
             tap("回归测试词条")
-            waitFor { locate("关闭面板") == null }
+            try {
+                waitFor { locate("搜索常用语") == null }
+            } catch (failure: AssertionError) {
+                throw AssertionError("填充后面板未关闭，服务提示：${QuickTextAccessibilityService.instance?.lastFailure.orEmpty()}", failure)
+            }
             inst.runOnMainSync {
                 assertEquals("甲中文🙂\nHello乙", activity.editor.text.toString())
                 assertEquals(1 + phrase.content.length, activity.editor.selectionStart)
                 assertTrue(activity.editor.hasFocus())
             }
             assertTrue("填充后输入法仍可见", ui.windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD })
+            inst.runOnMainSync {
+                activity.editor.setText("甲乙")
+                activity.editor.setSelection(1)
+                QuickTextAccessibilityService.overlay!!.showPanel("回归测试")
+            }
+            tap("搜索常用语")
+            waitFor { locate("搜索常用语")?.isFocused == true }
+            fun searchFor(query: String) {
+                assertTrue(locate("搜索常用语")!!.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,
+                    android.os.Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, query) }))
+            }
+            searchFor("没有这样的词条")
+            waitFor { locate("未找到匹配常用语") != null }
+            searchFor("hello")
+            tap("回归测试词条")
+            waitFor { locate("搜索常用语") == null }
+            inst.runOnMainSync {
+                assertEquals("甲${phrase.content}乙", activity.editor.text.toString())
+                assertTrue(activity.editor.hasFocus())
+            }
             // 多次真实开关，检查旧窗口和任务是否残留。
             repeat(5) {
                 inst.runOnMainSync { QuickTextAccessibilityService.overlay!!.showPanel("回归测试") }
-                tap("关闭面板")
-                waitFor { locate("关闭面板") == null }
+                tap("QuickText 入口")
+                waitFor { locate("搜索常用语") == null }
             }
             inst.runOnMainSync { activity.editor.setText("ABC"); activity.editor.setSelection(1,2) }
             inst.runOnMainSync { QuickTextAccessibilityService.overlay!!.showPanel("回归测试") }
             tap("回归测试词条")
-            waitFor { locate("关闭面板") == null }
+            waitFor { locate("搜索常用语") == null }
             inst.runOnMainSync { assertEquals("A${phrase.content}C", activity.editor.text.toString()) }
+            inst.runOnMainSync { QuickTextAccessibilityService.overlay!!.showPanel("回归测试") }
+            waitFor { locate("搜索常用语") != null }
+            inst.runOnMainSync { assertTrue(activity.focusSink.requestFocus()) }
+            waitFor { locate("搜索常用语") == null }
+            val outsideClicks = java.util.concurrent.atomic.AtomicInteger()
+            inst.runOnMainSync {
+                activity.editor.requestFocus()
+                activity.editor.setOnClickListener { outsideClicks.incrementAndGet() }
+                QuickTextAccessibilityService.overlay!!.showPanel("回归测试")
+            }
+            waitFor { locate("搜索常用语") != null }
+            tap(activity.editor.text.toString())
+            waitFor { locate("搜索常用语") == null && outsideClicks.get() == 1 }
+            inst.runOnMainSync { assertTrue(activity.editor.hasFocus()) }
             // 面板先打开，随后回到原应用输入框：直接点击词条即可，无需关闭重开。
             inst.runOnMainSync {
                 activity.editor.setText("甲乙")
@@ -97,8 +135,10 @@ class OverlayRegressionTest {
             }
             waitFor { locate("回归测试词条") != null }
             inst.runOnMainSync { activity.editor.requestFocus(); activity.editor.setSelection(1) }
+            // 编辑框重新聚焦时系统可能调整窗口，等坐标稳定后再下注入触摸。
+            ui.waitForIdle(250, 3000)
             tap("回归测试词条")
-            waitFor { locate("关闭面板") == null }
+            waitFor { locate("搜索常用语") == null }
             inst.runOnMainSync { assertEquals("甲${phrase.content}乙", activity.editor.text.toString()) }
             // 密码框必须拒绝，拒绝后关闭按钮仍然能响应。
             inst.runOnMainSync {
@@ -108,8 +148,8 @@ class OverlayRegressionTest {
             }
             tap("回归测试词条")
             waitFor { locate("请点击原应用的普通输入框，再点词条即可") != null }
-            tap("关闭面板")
-            waitFor { locate("关闭面板") == null }
+            tap("QuickText 入口")
+            waitFor { locate("搜索常用语") == null }
             inst.runOnMainSync { assertEquals("secret", activity.editor.text.toString()) }
             // 跨包、跨进程的实际输入框，不通过 View 直接修改结果。
             inst.context.startActivity(Intent(inst.context, ExternalEditorActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
@@ -122,7 +162,7 @@ class OverlayRegressionTest {
             waitFor { ui.windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
             inst.runOnMainSync { QuickTextAccessibilityService.overlay!!.showPanel("回归测试") }
             tap("回归测试词条")
-            waitFor { locate("关闭面板") == null }
+            waitFor { locate("搜索常用语") == null }
             waitFor { locate("甲${phrase.content}乙") != null }
             val external = locate("甲${phrase.content}乙")!!
             assertTrue(external.isFocused)
