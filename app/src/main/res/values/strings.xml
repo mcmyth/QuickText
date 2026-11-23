@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">QuickText</string>
+    <string name="accessibility_description">仅在您点击常用语时，将内容插入当前非密码输入框。</string>
+</resources>
