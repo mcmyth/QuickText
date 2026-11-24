@@ -278,7 +278,14 @@ class OverlayController(private val context: Context, private val independent: B
             val count=text("",11,color.muted)
             footer.addView(count,LinearLayout.LayoutParams(0,-2,1f))
             val rootMode = RootAccess.enabled(context)
-            footer.addView(text(if (xposedMode) "系统框架注入" else if (rootMode) "Root 直接粘贴" else if (independent) "点选复制" else "点选即填入",11,color.muted))
+            val independentRoot = independent && ServiceRuntime.selectedMode(context) == "Root"
+            footer.addView(text(when {
+                xposedMode -> "系统框架注入"
+                independentRoot && !rootMode -> "Root 未获授权"
+                rootMode -> "Root 直接粘贴"
+                independent -> "点选复制"
+                else -> "点选即填入"
+            }, 11, color.muted))
             card.addView(footer)
             fun message(value:String,error:Boolean=false) {
                 status.text=value;status.setTextColor(if(error)color.error else color.muted);status.visibility=View.VISIBLE
@@ -359,11 +366,15 @@ class OverlayController(private val context: Context, private val independent: B
                                         }
                                         if (panel !== frame) return@launch
                                         if (success) hidePanel()
-                                        else if (panel === frame) message("系统填充未执行，请检查 LSPosed 是否只勾选系统框架并先点入文本框", true)
+                                        else if (panel === frame) message("未能确认填充。请检查输入框；若仍无法填入，可切换到无障碍模式。", true)
                                     }
                                     return@setOnClickListener
                                 }
-                                if (rootMode && independent) {
+                                if (independentRoot) {
+                                    if (!RootAccess.enabled(context)) {
+                                        message("Root 未获授权。请在 QuickText 设置中检测并授权。", true)
+                                        return@setOnClickListener
+                                    }
                                     message("正在填充…")
                                     filling = scope.launch {
                                         val success = try { fillWithRootDirect(frame, phrase.content) }

@@ -145,6 +145,14 @@ public final class SystemBridgeModule extends XposedModule {
             public void onReceive(Context source, Intent intent) {
                 if (!ACTION.equals(intent.getAction())
                     || SystemClock.elapsedRealtime() > intent.getLongExtra("expires", 0)) return;
+                // Status checks acknowledge receiver availability without touching input.
+                if (intent.getBooleanExtra("status_only", false)) {
+                    if (isOrderedBroadcast()) {
+                        setResultCode(Activity.RESULT_OK);
+                        setResultData("ok");
+                    }
+                    return;
+                }
                 PendingResult pending = goAsync();
                 new Thread(() -> {
                     int code = Activity.RESULT_CANCELED;

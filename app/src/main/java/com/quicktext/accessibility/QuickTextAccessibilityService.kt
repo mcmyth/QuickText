@@ -242,10 +242,19 @@ class QuickTextAccessibilityService : AccessibilityService() {
     }
     override fun onServiceConnected() {
         instance = this
-        stopService(android.content.Intent(this, com.quicktext.overlay.IndependentOverlayService::class.java))
-        overlay?.removeAll()
         com.quicktext.ServiceRuntime.connected(true)
-        overlay = OverlayController(this).also { it.showHandle() }
+        updatePanelMode()
+    }
+
+    internal fun updatePanelMode() {
+        if (com.quicktext.ServiceRuntime.selectedMode(this) == "无障碍") {
+            if (overlay == null) overlay = OverlayController(this).also { it.showHandle() }
+        } else {
+            overlay?.removeAll()
+            overlay = null
+            target = null
+            sessionPackage = null
+        }
     }
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         when (event.eventType) {

@@ -1,11 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
-    <permission android:name="com.quicktext.permission.LSPOSED_FILL"
-        android:protectionLevel="signature"/>
     <permission android:name="com.quicktext.permission.SYSTEM_FILL"
         android:protectionLevel="signature"/>
-    <uses-permission android:name="com.quicktext.permission.LSPOSED_FILL"/>
     <uses-permission android:name="com.quicktext.permission.SYSTEM_FILL"/>
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>

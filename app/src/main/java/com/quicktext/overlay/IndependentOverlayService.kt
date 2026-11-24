@@ -10,7 +10,6 @@ import android.content.res.Configuration
 import android.provider.Settings
 import com.quicktext.MainActivity
 import com.quicktext.RootAccess
-import com.quicktext.accessibility.QuickTextAccessibilityService
 import com.quicktext.fill.SystemFillEngine
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -18,7 +17,8 @@ class IndependentOverlayService : Service() {
     override fun onBind(intent: Intent?) = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == STOP || !Settings.canDrawOverlays(this) || QuickTextAccessibilityService.overlay != null) {
+        val mode = com.quicktext.ServiceRuntime.selectedMode(this)
+        if (intent?.action == STOP || !Settings.canDrawOverlays(this) || mode !in setOf("Root", "LSPosed")) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -44,7 +44,7 @@ class IndependentOverlayService : Service() {
         if (controller == null) {
             val overlay = OverlayController(this, independent = true)
             try {
-                overlay.showHandle()
+                if (!SystemFillEngine.selected(this) || edgeHandleEnabled(this)) overlay.showHandle()
                 controller = overlay
                 running.value = true
             } catch (_: SecurityException) {
@@ -61,13 +61,25 @@ class IndependentOverlayService : Service() {
     }
 
     override fun onDestroy() {
-        controller?.removeAll()
-        controller = null
-        running.value = false
+        clearPanel()
         super.onDestroy()
     }
 
     companion object {
+        internal fun clearPanel() {
+            controller?.removeAll()
+            controller = null
+            running.value = false
+        }
+
+        internal fun edgeHandleEnabled(context: android.content.Context): Boolean =
+            context.getSharedPreferences("overlay_settings", MODE_PRIVATE).getBoolean("edge_handle", true)
+
+        internal fun setEdgeHandleEnabled(context: android.content.Context, enabled: Boolean) {
+            context.getSharedPreferences("overlay_settings", MODE_PRIVATE).edit()
+                .putBoolean("edge_handle", enabled).apply()
+        }
+
         private const val CHANNEL = "quicktext_independent"
         private const val STOP = "com.quicktext.STOP_INDEPENDENT"
         internal val running = MutableStateFlow(false)

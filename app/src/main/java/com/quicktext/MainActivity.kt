@@ -66,6 +66,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.Role
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.quicktext.accessibility.QuickTextAccessibilityService
@@ -132,8 +133,49 @@ class MainActivity : ComponentActivity() {
         var editing by rememberSaveable(stateSaver = phraseSaver) { mutableStateOf<Phrase?>(null) }
         var testing by rememberSaveable { mutableStateOf(false) }
         val service by ServiceRuntime.state.collectAsStateWithLifecycle()
-        var lsposedFill by rememberSaveable {
-            mutableStateOf(com.quicktext.fill.SystemFillEngine.selected(this@MainActivity))
+        val modePrefs = remember { getSharedPreferences("fill_mode", MODE_PRIVATE) }
+        var mode by remember { mutableStateOf(ServiceRuntime.selectedMode(this@MainActivity)) }
+        val independent by com.quicktext.overlay.IndependentOverlayService.running.collectAsStateWithLifecycle()
+        val rootStatus by vm.rootStatus.collectAsStateWithLifecycle()
+        val overlayService = remember { Intent(this@MainActivity, com.quicktext.overlay.IndependentOverlayService::class.java) }
+        var moduleActive by remember { mutableStateOf<Boolean?>(null) }
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        val monitorModule = mode == "LSPosed" || tab == 1
+        LaunchedEffect(monitorModule, lifecycle) {
+            if (monitorModule) {
+                lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                    var misses = 0
+                    while (true) {
+                        if (com.quicktext.fill.SystemFillEngine.isModuleActive(this@MainActivity)) {
+                            misses = 0
+                            moduleActive = true
+                        } else {
+                            misses++
+                            if (misses >= 2) moduleActive = false
+                        }
+                        kotlinx.coroutines.delay(3_000)
+                    }
+                }
+            }
+        }
+        LaunchedEffect(mode, rootStatus) {
+            when {
+                mode != "Root" -> RootAccess.setEnabled(this@MainActivity, false)
+                rootStatus == RootStatus.GRANTED -> RootAccess.setEnabled(this@MainActivity, true)
+                rootStatus != RootStatus.UNCHECKED && rootStatus != RootStatus.CHECKING ->
+                    RootAccess.setEnabled(this@MainActivity, false)
+            }
+        }
+        fun selectMode(next: String) {
+            if (mode == next) return
+            com.quicktext.overlay.IndependentOverlayService.clearPanel()
+            stopService(overlayService)
+            RootAccess.setEnabled(this@MainActivity, next == "Root" && rootStatus == RootStatus.GRANTED)
+            RootAccess.select(this@MainActivity, next == "Root")
+            com.quicktext.fill.SystemFillEngine.select(this@MainActivity, next == "LSPosed")
+            modePrefs.edit().putString("mode", next).apply()
+            QuickTextAccessibilityService.instance?.updatePanelMode()
+            mode = next
         }
         val editorCategories by vm.categories.collectAsStateWithLifecycle()
         val snackbar = remember { SnackbarHostState() }
@@ -162,7 +204,53 @@ class MainActivity : ComponentActivity() {
             contentResolver.registerContentObserver(Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES), false, settingsObserver)
             onDispose { owner.lifecycle.removeObserver(observer); contentResolver.unregisterContentObserver(settingsObserver) }
         }
-        val status = when { service.connected -> "已启用无障碍"; authorized -> "等待服务连接"; else -> "未激活" }
+        val rootReady = rootStatus == RootStatus.GRANTED ||
+            (rootStatus == RootStatus.UNCHECKED && RootAccess.enabled(this@MainActivity))
+        val active = when (mode) {
+            "无障碍" -> service.connected
+            "Root" -> rootReady && independent
+            "LSPosed" -> moduleActive == true
+            else -> false
+        }
+        val status = when (mode) {
+            "无障碍" -> when {
+                active -> "无障碍 · 已激活"
+                authorized -> "无障碍 · 等待连接"
+                else -> "无障碍 · 未启用"
+            }
+            "Root" -> when {
+                active -> "Root · 已激活"
+                !rootReady -> "Root · ${rootStatus.label}"
+                else -> "Root · 面板未就绪"
+            }
+            "LSPosed" -> when {
+                moduleActive == null -> "LSPosed · 正在检测模块"
+                moduleActive == false -> "LSPosed · 模块未响应"
+                else -> "LSPosed · 模块已激活"
+            }
+            else -> "尚未选择填充模式"
+        }
+        LaunchedEffect(mode, lifecycle) {
+            if (mode == "LSPosed") {
+                lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                    if (!com.quicktext.overlay.IndependentOverlayService.running.value &&
+                        Settings.canDrawOverlays(this@MainActivity)) {
+                        try {
+                            startForegroundService(overlayService)
+                        } catch (_: IllegalStateException) {
+                            // The activity may no longer be eligible to start a foreground service.
+                        }
+                    }
+                }
+            }
+        }
+        val modeState = when {
+            mode == "LSPosed" && active -> ModeState.Ready
+            active -> ModeState.Active
+            mode == "Root" && (rootReady || rootStatus == RootStatus.CHECKING) -> ModeState.Pending
+            mode == "无障碍" && authorized -> ModeState.Pending
+            else -> ModeState.Inactive
+        }
         BackHandler(enabled = editing != null || testing) { editing = null; testing = false }
         Scaffold(
             snackbarHost = { SnackbarHost(snackbar) },
@@ -188,9 +276,9 @@ class MainActivity : ComponentActivity() {
                         vm.save(p.id, title, content, category, favorite) { editing = null }
                     }) }
                     3 -> TestPage(vm, onBack = { testing = false })
-                    1 -> SettingsPage(status, service, vm, lsposedFill,
-                        onLsposedChange = { lsposedFill = it }, onTest = { testing = true })
-                    else -> Phrases(vm, status, service.connected, lsposedFill, onEdit = { editing = it })
+                    1 -> SettingsPage(status, modeState, service, vm, mode, ::selectMode,
+                        independent, rootReady, moduleActive, overlayService, onTest = { testing = true })
+                    else -> Phrases(vm, status, modeState, onSetup = { tab = 1 }, onEdit = { editing = it })
                 }
             }
         }
@@ -199,8 +287,8 @@ class MainActivity : ComponentActivity() {
     @Composable private fun Phrases(
         vm: PhraseViewModel,
         status: String,
-        connected: Boolean,
-        lsposedFill: Boolean,
+        modeState: ModeState,
+        onSetup: () -> Unit,
         onEdit: (Phrase) -> Unit
     ) {
         val phrases by vm.phrases.collectAsStateWithLifecycle()
@@ -298,7 +386,7 @@ class MainActivity : ComponentActivity() {
             Text("QuickText", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
             Text("常用表达，随手填入", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(20.dp))
-            StatusCard(status, connected, lsposedFill)
+            StatusCard(status, modeState, onSetup)
             Spacer(Modifier.height(20.dp))
             OutlinedTextField(query, { vm.query.value = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
                 placeholder = { Text("搜索标题或内容") }, leadingIcon = { Icon(Icons.Default.Search, null) },
@@ -589,42 +677,92 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    @Composable private fun StatusCard(status: String, connected: Boolean, lsposedFill: Boolean) {
-        Card(onClick = { if (!lsposedFill) accessibilitySettings() }, colors = CardDefaults.cardColors(
-            containerColor = if (connected || lsposedFill) MaterialTheme.colorScheme.primaryContainer
-            else MaterialTheme.colorScheme.surfaceContainerHigh
-        ), modifier = Modifier.fillMaxWidth()) {
+    private enum class ModeState {
+        Active, Ready, Pending, Inactive
+    }
+
+    @Composable private fun modeCardColors(state: ModeState): CardColors {
+        val colors = MaterialTheme.colorScheme
+        val dark = isSystemInDarkTheme()
+        val (background, foreground) = when (state) {
+            ModeState.Active, ModeState.Ready ->
+                if (dark) Color(0xFF123723) to Color(0xFFDDF8E5)
+                else Color(0xFFDAF8E3) to Color(0xFF12331E)
+            ModeState.Pending -> colors.tertiaryContainer to colors.onTertiaryContainer
+            ModeState.Inactive -> colors.surfaceContainerLow to colors.onSurface
+        }
+        val animatedBackground by animateColorAsState(background, tween(240), label = "状态卡背景")
+        val animatedForeground by animateColorAsState(foreground, tween(240), label = "状态卡文字")
+        return CardDefaults.cardColors(containerColor = animatedBackground, contentColor = animatedForeground)
+    }
+
+    @Composable private fun ModeTitle(title: String, state: ModeState) {
+        val colors = MaterialTheme.colorScheme
+        val dotColor = when (state) {
+            ModeState.Active, ModeState.Ready ->
+                if (isSystemInDarkTheme()) Color(0xFF70DB91) else Color(0xFF168641)
+            ModeState.Pending -> colors.onTertiaryContainer
+            ModeState.Inactive -> colors.outline
+        }
+        val animatedDot by animateColorAsState(dotColor, tween(240), label = "状态圆点")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Surface(modifier = Modifier.size(7.dp), shape = RoundedCornerShape(50), color = animatedDot) {}
+            Text(title, style = MaterialTheme.typography.titleMedium)
+        }
+    }
+
+    @Composable private fun StatusCard(status: String, modeState: ModeState, onSetup: () -> Unit) {
+        val active = modeState == ModeState.Active || modeState == ModeState.Ready
+        Card(onClick = onSetup, colors = modeCardColors(modeState), modifier = Modifier.fillMaxWidth()) {
             Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Icon(if (connected || lsposedFill) Icons.Default.CheckCircle else Icons.Default.Info, null, tint = MaterialTheme.colorScheme.primary)
-                Column(Modifier.weight(1f)) {
-                    Text(if (lsposedFill) "已选择 LSPosed 模式" else status, style = MaterialTheme.typography.titleMedium)
-                    Text(if (lsposedFill) "启用 QuickText 模块并只勾选系统框架；在设置里启动独立面板"
-                        else if (connected) "无障碍模式 · 点击白条或横滑唤出"
-                        else "开启无障碍，即可在其他应用中填充", style = MaterialTheme.typography.bodySmall)
+                Icon(if (active) Icons.Default.CheckCircle else Icons.Default.Info, null)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ModeTitle(status, modeState)
+                    Text(when (modeState) {
+                        ModeState.Ready -> "点此查看面板与唤出设置"
+                        ModeState.Active -> "在目标输入框中点白条选词"
+                        else -> "前往设置查看启用步骤"
+                    },
+                        style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
     }
+
     @Composable private fun SettingsPage(
         status: String,
+        modeState: ModeState,
         state: ServiceState,
         vm: PhraseViewModel,
-        initialLsposedFill: Boolean,
-        onLsposedChange: (Boolean) -> Unit,
+        mode: String,
+        onModeChange: (String) -> Unit,
+        independent: Boolean,
+        rootReady: Boolean,
+        moduleActive: Boolean?,
+        overlayService: Intent,
         onTest: () -> Unit
     ) {
-        val independent by com.quicktext.overlay.IndependentOverlayService.running.collectAsStateWithLifecycle()
-        var wantsRoot by rememberSaveable { mutableStateOf(RootAccess.selected(this@MainActivity)) }
         val rootStatus by vm.rootStatus.collectAsStateWithLifecycle()
-        val overlayService = remember { Intent(this@MainActivity, com.quicktext.overlay.IndependentOverlayService::class.java) }
-        var wantsXposed by rememberSaveable { mutableStateOf(initialLsposedFill) }
-        LaunchedEffect(rootStatus, wantsRoot, wantsXposed) {
-            when {
-                !wantsRoot || wantsXposed -> RootAccess.setEnabled(this@MainActivity, false)
-                rootStatus == RootStatus.GRANTED -> RootAccess.setEnabled(this@MainActivity, true)
-                rootStatus in setOf(RootStatus.DENIED, RootStatus.UNAVAILABLE, RootStatus.TIMEOUT, RootStatus.ERROR) ->
-                    RootAccess.setEnabled(this@MainActivity, false)
+        var edgeHandle by remember {
+            mutableStateOf(com.quicktext.overlay.IndependentOverlayService.edgeHandleEnabled(this@MainActivity))
+        }
+        var canOverlay by remember { mutableStateOf(Settings.canDrawOverlays(this@MainActivity)) }
+        var retryPanel by remember { mutableStateOf(false) }
+        var retryAttempt by remember { mutableIntStateOf(0) }
+        LaunchedEffect(mode, moduleActive, independent, canOverlay, retryAttempt) {
+            retryPanel = false
+            if (mode == "LSPosed" && moduleActive == true && !independent && canOverlay) {
+                kotlinx.coroutines.delay(1_500)
+                retryPanel = true
             }
+        }
+        val owner = LocalLifecycleOwner.current
+        DisposableEffect(owner) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) canOverlay = Settings.canDrawOverlays(this@MainActivity)
+            }
+            owner.lifecycle.addObserver(observer)
+            onDispose { owner.lifecycle.removeObserver(observer) }
         }
         val backupBusy by vm.backupBusy.collectAsStateWithLifecycle()
         val exportBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
@@ -654,79 +792,91 @@ class MainActivity : ComponentActivity() {
             item { Text("设置", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold) }
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("填充模式", style = MaterialTheme.typography.titleMedium)
-                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(selected = !wantsRoot && !wantsXposed, onClick = {
-                            wantsXposed = false
-                            com.quicktext.fill.SystemFillEngine.select(this@MainActivity, false)
-                            onLsposedChange(false)
-                            wantsRoot = false
-                            RootAccess.select(this@MainActivity, false)
-                            RootAccess.setEnabled(this@MainActivity, false)
-                            if (independent) stopService(overlayService)
-                        }, label = { Text("无障碍模式") })
-                        FilterChip(selected = wantsRoot && !wantsXposed, onClick = {
-                            wantsXposed = false
-                            com.quicktext.fill.SystemFillEngine.select(this@MainActivity, false)
-                            onLsposedChange(false)
-                            wantsRoot = true
-                            RootAccess.select(this@MainActivity, true)
-                        }, label = { Text("Root 模式") })
-                        FilterChip(selected = wantsXposed, onClick = {
-                            wantsXposed = true
-                            wantsRoot = false
-                            RootAccess.select(this@MainActivity, false)
-                            RootAccess.setEnabled(this@MainActivity, false)
-                            com.quicktext.fill.SystemFillEngine.select(this@MainActivity, true)
-                            onLsposedChange(true)
-                        }, label = { Text("LSPosed 模式") })
+                    val activeMode = when {
+                        modeState == ModeState.Active || modeState == ModeState.Ready -> mode
+                        else -> null
                     }
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+                    val modeHeading = if (activeMode == null) "当前状态：未激活"
+                        else "当前状态：$activeMode 已激活"
+                    Text(modeHeading,
+                        style = MaterialTheme.typography.titleMedium)
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (option in listOf("无障碍", "Root", "LSPosed")) {
+                            val available = when (option) {
+                                "无障碍" -> state.connected
+                                "Root" -> rootReady
+                                "LSPosed" -> moduleActive == true
+                                else -> false
+                            }
+                            FilterChip(
+                                selected = mode == option,
+                                onClick = { onModeChange(option) },
+                                label = { Text(option) },
+                                leadingIcon = if (available) {
+                                    {
+                                        Surface(
+                                            modifier = Modifier.size(7.dp),
+                                            shape = RoundedCornerShape(50),
+                                            color = if (isSystemInDarkTheme()) Color(0xFF70DB91) else Color(0xFF168641)
+                                        ) {}
+                                    }
+                                } else null
+                            )
+                        }
+                    }
+                    Card(colors = modeCardColors(modeState)) {
                         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (wantsXposed) {
-                                Text("系统框架全局填充", style = MaterialTheme.typography.titleMedium)
-                                Text("在 LSPosed 中启用 QuickText，只勾选“系统框架（system）”。模块通过系统服务向当前输入焦点注入粘贴，可覆盖原生输入框、WebView 和多数自定义输入框。")
-                                Text("模块直接向当前输入连接提交文本，不修改剪贴板。请先手动点进目标文本框；不要用于密码框。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                if (state.connected) TextButton(onClick = { accessibilitySettings() }) { Text("关闭无障碍后测试") }
-                                else TextButton(onClick = {
-                                    when {
-                                        independent -> stopService(overlayService)
-                                        !Settings.canDrawOverlays(this@MainActivity) ->
-                                            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:$packageName")))
-                                        else -> startForegroundService(overlayService)
-                                    }
-                                }) { Text(if (independent) "停止独立面板" else if (Settings.canDrawOverlays(this@MainActivity)) "启动独立面板" else "授权悬浮窗") }
-                            } else if (!wantsRoot) {
-                                Text(status, style = MaterialTheme.typography.titleMedium)
-                                Text("启用系统里的「QuickText 自动填充」，再在普通输入框中点白条选词。")
-                                TextButton(onClick = { accessibilitySettings() }) { Text("打开无障碍设置") }
-                            } else {
-                                Text(rootStatus.label, style = MaterialTheme.typography.titleMedium)
-                                Text("先在 Root 管理器授权 QuickText。Root 模式通过独立悬浮面板工作，不需要开启无障碍。")
-                                TextButton(enabled = rootStatus != RootStatus.CHECKING, onClick = vm::requestRoot) {
-                                    Text(if (rootStatus == RootStatus.UNCHECKED) "检测并授权" else "重新检测")
+                            ModeTitle(status, modeState)
+                            when (mode) {
+                                "无障碍" -> {
+                                    Text(if (state.connected) "在目标输入框中点白条选词。"
+                                        else "在系统设置中启用「QuickText 自动填充」。")
+                                    TextButton(onClick = { accessibilitySettings() }) { Text("打开无障碍设置") }
                                 }
-                                val rootReady = rootStatus == RootStatus.GRANTED ||
-                                    (rootStatus == RootStatus.UNCHECKED && RootAccess.enabled(this@MainActivity))
-                                Text(if (rootReady && independent) "Root 独立面板已运行，点选词条即粘贴到原输入框"
-                                    else if (state.connected) "请先关闭无障碍服务，再启动 Root 独立面板。"
-                                    else "关闭无障碍后，启动 Root 独立面板即可使用。")
-                                if (state.connected) TextButton(onClick = { accessibilitySettings() }) { Text("关闭无障碍服务") }
-                                if (!state.connected || independent) TextButton(onClick = {
+                                "LSPosed" -> when {
+                                    moduleActive == false ->
+                                        Text("在 LSPosed 中启用 QuickText，作用域选择「系统框架」。")
+                                    moduleActive == true && !canOverlay -> TextButton(onClick = {
+                                        startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                            android.net.Uri.parse("package:$packageName")))
+                                    }) { Text("授权悬浮窗") }
+                                    independent && moduleActive == true -> Text(if (edgeHandle)
+                                        "点边缘白条或用 Shell 命令唤出面板。" else "用下方 Shell 命令唤出面板。")
+                                    retryPanel -> TextButton(onClick = {
+                                        retryAttempt++
+                                        try {
+                                            startForegroundService(overlayService)
+                                        } catch (_: IllegalStateException) {
+                                            // Let the retry timer restore the action.
+                                        }
+                                    }) { Text("重试启动") }
+                                }
+                                "Root" -> {
                                     when {
-                                        independent -> stopService(overlayService)
-                                        !Settings.canDrawOverlays(this@MainActivity) ->
-                                            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:$packageName")))
-                                        else -> startForegroundService(overlayService)
+                                        !rootReady -> {
+                                            Text("在 Root 管理器中授权 QuickText。")
+                                            TextButton(enabled = rootStatus != RootStatus.CHECKING, onClick = vm::requestRoot) {
+                                                Text("检测并授权")
+                                            }
+                                        }
+                                        else -> Text(if (independent) "在目标输入框中点白条选词。"
+                                            else if (canOverlay) "启动独立面板。" else "允许 QuickText 显示悬浮窗。")
                                     }
-                                }) { Text(if (independent) "停止独立面板" else if (Settings.canDrawOverlays(this@MainActivity)) "启动独立面板" else "授权悬浮窗") }
+                                    if (independent || rootReady) {
+                                        TextButton(onClick = {
+                                            when {
+                                                independent -> stopService(overlayService)
+                                                !canOverlay -> startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                                    android.net.Uri.parse("package:$packageName")))
+                                                else -> startForegroundService(overlayService)
+                                            }
+                                        }) { Text(if (independent) "停止独立面板" else if (canOverlay) "启动独立面板" else "授权悬浮窗") }
+                                    }
+                                }
+                                else -> Text("选择上方任一模式，按提示完成启用。")
                             }
                         }
                     }
-                    Text("登录密码请使用系统或浏览器的密码管理器。QuickText 的词条和 JSON 备份不用于保存密码。",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
             item {
@@ -763,10 +913,15 @@ class MainActivity : ComponentActivity() {
             item {
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                     ListItem(headlineContent = { Text("边缘白条") }, supportingContent = { Text("长按后拖动，松开吸附最近的左右边缘") }, trailingContent = {
-                        Switch(state.handleVisible, onCheckedChange = { enabled ->
-                            (QuickTextAccessibilityService.overlay ?: com.quicktext.overlay.IndependentOverlayService.controller)
+                        Switch(if (mode == "LSPosed") edgeHandle else state.handleVisible, onCheckedChange = { enabled ->
+                            if (mode == "LSPosed") {
+                                edgeHandle = enabled
+                                com.quicktext.overlay.IndependentOverlayService.setEdgeHandleEnabled(this@MainActivity, enabled)
+                            }
+                            (if (mode == "无障碍") QuickTextAccessibilityService.overlay
+                            else com.quicktext.overlay.IndependentOverlayService.controller)
                                 ?.let { if (enabled) it.showHandle() else it.hideHandle() }
-                        }, enabled = state.connected || independent)
+                        }, enabled = mode == "LSPosed" || (mode == "无障碍" && state.connected) || (mode == "Root" && independent))
                     })
                 }
             }

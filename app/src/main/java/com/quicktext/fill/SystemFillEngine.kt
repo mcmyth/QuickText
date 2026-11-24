@@ -12,8 +12,8 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Sends text to the system_server bridge. The bridge temporarily puts the text on the clipboard
- * and injects KEYCODE_PASTE into the current focused input connection.
+ * Sends text to the system_server bridge, which commits it through the current focused input
+ * connection. No clipboard contents or key events are used.
  */
 internal object SystemFillEngine {
     private const val ACTION = "com.quicktext.LSPOSED_SYSTEM_FILL"
@@ -29,13 +29,22 @@ internal object SystemFillEngine {
         context.getSharedPreferences(PREFS, 0).edit().putBoolean(SELECTED, selected).apply()
     }
 
+    suspend fun isModuleActive(context: Context): Boolean = exchange(context, null)
+
     suspend fun fill(context: Context, text: String): Boolean {
         if (text.isEmpty() || text.length > MAX_TEXT_LENGTH) return false
-        return withTimeoutOrNull(6_000) {
+        return exchange(context, text)
+    }
+
+    private suspend fun exchange(context: Context, text: String?): Boolean {
+        return withTimeoutOrNull(if (text == null) 1_500L else 6_000L) {
             suspendCancellableCoroutine { reply ->
                 val request = Intent(ACTION)
                     .setPackage(SYSTEM_PACKAGE)
-                    .putExtra("text", text)
+                    .apply {
+                        if (text == null) putExtra("status_only", true)
+                        else putExtra("text", text)
+                    }
                     .putExtra("expires", SystemClock.elapsedRealtime() + 5_000)
                     .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
                 val result = object : BroadcastReceiver() {
