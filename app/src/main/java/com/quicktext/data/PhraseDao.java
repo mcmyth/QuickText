@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.Flow;
  @Query("UPDATE phrases SET title = :title, content = :content, category = :category, favorite = :favorite, updatedAt = :updatedAt WHERE id = :id") void edit(long id, String title, String content, String category, boolean favorite, long updatedAt);
  @Query("SELECT DISTINCT p.category FROM phrases p LEFT JOIN category_positions c ON p.category = c.name WHERE p.category NOT IN ('全部', '收藏', '', '" + CLIPBOARD + "') ORDER BY c.position IS NULL, c.position, p.category COLLATE NOCASE, p.category") Flow<List<String>> categories();
  @Query("SELECT content FROM phrases WHERE category = '" + CLIPBOARD + "' ORDER BY id DESC LIMIT 1") String latestClip();
+ @Query("SELECT EXISTS(SELECT 1 FROM phrases WHERE category = '" + CLIPBOARD + "' AND content = :content)") boolean clipExists(String content);
  @Query("DELETE FROM phrases WHERE id IN (SELECT id FROM phrases WHERE category = '" + CLIPBOARD + "' ORDER BY id DESC LIMIT -1 OFFSET :limit)") void trimClips(int limit);
  @Transaction default void recordClip(Phrase clip, int limit) {
      if (!clip.content.equals(latestClip())) insert(clip);

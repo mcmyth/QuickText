@@ -15,8 +15,8 @@ android {
         applicationId = "com.quicktext"
         minSdk = 28
         targetSdk = 36
-        versionCode = 18
-        versionName = "1.5.3"
+        versionCode = 25
+        versionName = "1.6.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

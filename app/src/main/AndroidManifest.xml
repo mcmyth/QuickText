@@ -36,6 +36,10 @@
         <receiver android:name=".receiver.CommandReceiver" android:exported="true">
             <intent-filter><action android:name="com.quicktext.COMMAND"/></intent-filter>
         </receiver>
+        <receiver android:name=".receiver.ClipboardCaptureReceiver" android:exported="true"
+            android:permission="android.permission.MANAGE_USERS">
+            <intent-filter><action android:name="com.quicktext.CLIPBOARD_CAPTURED"/></intent-filter>
+        </receiver>
     </application>
 
 </manifest>

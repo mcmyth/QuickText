@@ -376,7 +376,7 @@ class OverlayController(private val context: Context, private val independent: B
                                         }
                                         if (panel !== frame) return@launch
                                         if (success) hidePanel()
-                                        else if (panel === frame) message("未能确认填充。请检查输入框；若仍无法填入，可切换到无障碍模式。", true)
+                                        else if (panel === frame) message("未能确认填充，可重启系统再试或切换到无障碍模式。", true)
                                     }
                                     return@setOnClickListener
                                 }

@@ -976,7 +976,7 @@ class MainActivity : ComponentActivity() {
             item {
                 Card(onClick = { limitEditor = clipLimit.toString() }, modifier = Modifier.fillMaxWidth()) {
                     ListItem(headlineContent = { Text("剪贴板记录上限") },
-                        supportingContent = { Text("打开 QuickText 时记录当前复制的文字") },
+                        supportingContent = { Text("通过 LSPosed 系统框架记录复制过的文字") },
                         trailingContent = { Text("$clipLimit 条") })
                 }
             }

@@ -2,9 +2,11 @@ package com.quicktext.system;
 
 import android.app.Activity;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.os.Binder;
 import android.os.Build;
 import android.os.SystemClock;
 import io.github.libxposed.api.XposedModule;
@@ -21,18 +23,24 @@ import java.lang.reflect.Method;
 public final class SystemBridgeModule extends XposedModule {
     private static final String ACTION = "com.quicktext.LSPOSED_SYSTEM_FILL";
     private static final String PERMISSION = "com.quicktext.permission.SYSTEM_FILL";
+    private static final String CLIPBOARD_ACTION = "com.quicktext.CLIPBOARD_CAPTURED";
     private static final int MAX_TEXT_LENGTH = 32_768;
+    private static final int MAX_CLIPBOARD_TEXT_LENGTH = 100_000;
     private static Context systemContext;
     private static BroadcastReceiver systemReceiver;
     private static volatile ClassLoader systemServerLoader;
     private static volatile Object inputMethodManagerService;
     private static volatile Object currentInputConnection;
     private static volatile boolean inputHookInstalled;
+    private static volatile boolean clipboardHookInstalled;
+    private static String lastClipboardText;
+    private static long lastClipboardAt;
 
     @Override
     public void onSystemServerStarting(SystemServerStartingParam param) {
         systemServerLoader = param.getClassLoader();
         installInputServiceHook(systemServerLoader);
+        installClipboardHook(systemServerLoader);
         startBridge(param.getClassLoader());
     }
 
@@ -103,6 +111,102 @@ public final class SystemBridgeModule extends XposedModule {
         return -1;
     }
 
+    private void installClipboardHook(ClassLoader loader) {
+        if (loader == null || clipboardHookInstalled) return;
+        String className = Build.VERSION.SDK_INT >= 29
+            ? "com.android.server.clipboard.ClipboardService"
+            : "com.android.server.ClipboardService";
+        try {
+            Class<?> serviceClass = Class.forName(className, false, loader);
+            int hooked = 0;
+            for (Method method : serviceClass.getDeclaredMethods()) {
+                if (!method.getName().contains("setPrimaryClip")) continue;
+                int clipArgument = clipDataArgument(method.getParameterTypes());
+                if (clipArgument < 0) continue;
+                int index = clipArgument;
+                hook(method).intercept(chain -> {
+                    Object result = chain.proceed();
+                    android.util.Log.i(
+                        "QuickTextSystemBridge",
+                        "Clipboard write observed via " + method.getName()
+                    );
+                    publishClipboard((ClipData) chain.getArg(index));
+                    return result;
+                });
+                hooked++;
+            }
+            clipboardHookInstalled = hooked > 0;
+            android.util.Log.i(
+                "QuickTextSystemBridge",
+                "ClipboardService hooks=" + hooked
+            );
+        } catch (Throwable failure) {
+            android.util.Log.e("QuickTextSystemBridge", "Unable to hook clipboard service", failure);
+        }
+    }
+
+    private static int clipDataArgument(Class<?>[] types) {
+        for (int index = 0; index < types.length; index++) {
+            if (ClipData.class.isAssignableFrom(types[index])) return index;
+        }
+        return -1;
+    }
+
+    private static void publishClipboard(ClipData clip) {
+        Context context = systemContext;
+        if (context == null || clip == null || clip.getItemCount() == 0) {
+            android.util.Log.w("QuickTextSystemBridge", "Clipboard publish skipped");
+            return;
+        }
+        String label = clip.getDescription().getLabel() == null
+            ? ""
+            : clip.getDescription().getLabel().toString();
+        if (label.startsWith("QuickText")) {
+            android.util.Log.i("QuickTextSystemBridge", "QuickText clipboard skipped");
+            return;
+        }
+        if (clip.getDescription().getExtras() != null
+            && clip.getDescription().getExtras().getBoolean(
+                "android.content.extra.IS_SENSITIVE", false)) return;
+
+        String text = null;
+        for (int index = 0; index < clip.getItemCount(); index++) {
+            CharSequence value = clip.getItemAt(index).getText();
+            if (value != null && value.length() > 0) {
+                text = value.toString();
+                break;
+            }
+        }
+        if (text == null || text.isEmpty() || text.length() > MAX_CLIPBOARD_TEXT_LENGTH) {
+            android.util.Log.w("QuickTextSystemBridge", "Clipboard text rejected");
+            return;
+        }
+        android.util.Log.i(
+            "QuickTextSystemBridge",
+            "Clipboard text published length=" + text.length()
+        );
+        synchronized (SystemBridgeModule.class) {
+            long now = SystemClock.elapsedRealtime();
+            if (text.equals(lastClipboardText) && now - lastClipboardAt < 2_000) return;
+            lastClipboardText = text;
+            lastClipboardAt = now;
+        }
+        long identity = Binder.clearCallingIdentity();
+        try {
+            context.sendOrderedBroadcast(
+                new Intent(CLIPBOARD_ACTION)
+                    .setPackage("com.quicktext")
+                    .putExtra("text", text)
+                    .addFlags(Intent.FLAG_RECEIVER_FOREGROUND),
+                null
+            );
+        } catch (Throwable failure) {
+            android.util.Log.w("QuickTextSystemBridge", "Unable to publish clipboard", failure);
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+        }
+    }
+
     private void startBridge(ClassLoader loader) {
         if (loader == null) return;
         Thread thread = new Thread(() -> {
@@ -110,7 +214,10 @@ public final class SystemBridgeModule extends XposedModule {
                 Context context = systemContext(loader);
                 if (context != null) {
                     ClassLoader serverLoader = systemServerLoader;
-                    if (serverLoader != null) installInputServiceHook(serverLoader);
+                    if (serverLoader != null) {
+                        installInputServiceHook(serverLoader);
+                        installClipboardHook(serverLoader);
+                    }
                     if (registerBridge(context)) return;
                 }
                 SystemClock.sleep(200);

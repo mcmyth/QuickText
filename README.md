@@ -2,7 +2,7 @@
 
 QuickText 是一款安卓常用语快捷填充工具。把经常输入的回复、地址或模板存起来，在短信、浏览器等应用里通过屏幕边缘的小白条唤出面板，点选后直接填入当前输入框。可以继续使用原来的键盘，也不用来回复制粘贴。
 
-当前版本：`1.5.3`
+当前版本：`1.6.6`
 
 ## 填充模式
 
@@ -31,6 +31,20 @@ QuickText 是一款安卓常用语快捷填充工具。把经常输入的回复�
 
 目标应用不需要加入 LSPosed 作用域。已验证 Android 17/API 37 环境下，未加入作用域的外部编辑器也能从 `甲乙` 填充为 `甲ry乙`。
 
+## 剪贴板历史（LSPosed）
+
+启用并激活 QuickText 的 LSPosed 模块后，系统桥会在 `ClipboardService` 层记录其他应用复制的文本。默认保留最新 100 条，可在「设置 → 剪贴板记录上限」中调整为 1～1000 条；调小上限时会立即清理最旧的记录。
+
+在边缘面板中选择「剪贴板」分类，点选任意历史项即可像常用语一样直接填入当前输入框。连续写入相同内容或 Hook 对同一次复制产生多次回调时会去重。
+
+为避免明显误采集，以下内容不会写入历史：
+
+- `ClipData` 已标记为敏感内容的文本。
+- QuickText 自己写入的剪贴板内容，包括 Root 模式临时暂存和 Shell 命令。
+- 非文本内容、空文本，以及超过 100000 个字符的单条文本。
+
+剪贴板历史保存在本机 Room 数据库的保留分类 `quicktext:clipboard-history` 中，不进入 JSON 备份。复制前请自行判断内容是否敏感；未标记敏感标志的密码或验证码仍可能被系统识别为普通文本。
+
 ### 实现原理
 
 主 APK 内置 LSPosed 模块入口：
@@ -47,13 +61,22 @@ com.quicktext.system.SystemBridgeModule
 4. 调用 `finishComposingText` 结束当前组合文本。
 5. 调用 `commitText(text, 1)` 把内容提交到当前输入框。
 
-整个过程不调用 `ClipboardManager`，不修改用户剪贴板，也不注入 `KEYCODE_PASTE`。
+通过输入连接填充时不调用 `ClipboardManager`，不修改用户剪贴板，也不注入 `KEYCODE_PASTE`。
+
+剪贴板历史使用独立的系统 Hook：
+
+1. Hook `ClipboardService` 中带 `ClipData` 参数的 `setPrimaryClip` 方法。
+2. 在原方法完成后读取文本并过滤敏感、内部暂存和超长内容。
+3. 通过受系统权限保护的定向广播把文本交给 QuickText。
+4. 接收器写入 Room，删除超过上限的最旧记录；悬浮面板从同一分类读取并直接提交选中文本。
 
 核心代码位于：
 
 ```text
 app/src/main/java/com/quicktext/system/SystemBridgeModule.java
 app/src/main/java/com/quicktext/fill/SystemFillEngine.kt
+app/src/main/java/com/quicktext/receiver/ClipboardCaptureReceiver.kt
+app/src/main/java/com/quicktext/data/PhraseDao.java
 ```
 
 ### 限制
@@ -110,7 +133,7 @@ Root 模式会临时使用系统剪贴板和粘贴动作，可能短暂覆盖用
 
 ## 备份与换机
 
-在「设置 → 数据备份」导出 JSON 文件，可备份常用语、分类、收藏及顺序。在另一台设备上选择「导入备份」并打开该文件即可恢复。导入会保留现有数据，跳过标题、正文和分类都相同的词条。
+在「设置 → 数据备份」导出 JSON 文件，可备份常用语、分类、收藏及顺序。在另一台设备上选择「导入备份」并打开该文件即可恢复。导入会保留现有数据，跳过标题、正文和分类都相同的词条。剪贴板历史属于临时隐私数据，不包含在 JSON 备份中。
 
 常用语保存在本机，不需要账号或网络。密码框不应使用 LSPosed 或 Root 的直接注入/粘贴模式。
 
@@ -129,6 +152,13 @@ Root 模式会临时使用系统剪贴板和粘贴动作，可能短暂覆盖用
 - 确认系统无障碍设置中的「QuickText 自动填充」已开启。
 - 在「设置 → 测试文字填充」中先验证中文、Emoji 和光标选择。
 - 部分自定义输入框不暴露标准无障碍文本接口时，可尝试 LSPosed 模式。
+
+### 剪贴板历史没有新增记录
+
+- 确认 QuickText 的 LSPosed 模块已启用，作用域包含“系统框架”，并且更新后重启过设备。
+- 确认复制的是普通文本；图片、文件 URI、已标记敏感的内容会被跳过。
+- 检查「设置 → 剪贴板记录上限」是否有效，调小上限会删除较旧记录。
+- 若日志中没有 `ClipboardService hooks=`，关闭再启用模块并重启系统框架或设备。
 
 ## 开发
 
