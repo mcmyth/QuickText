@@ -13,6 +13,7 @@ import kotlinx.coroutines.sync.withLock
 @OptIn(ExperimentalCoroutinesApi::class)
 class PhraseViewModel(app: Application) : AndroidViewModel(app) {
     private val dao = QuickTextDatabase.get(app).phraseDao()
+    internal val categoryDisplay = CategoryDisplay.get(app)
     private val backup = PhraseBackup(QuickTextDatabase.get(app))
     private val resolver = app.contentResolver
     val backupBusy = MutableStateFlow(false)
@@ -124,13 +125,15 @@ class PhraseViewModel(app: Application) : AndroidViewModel(app) {
         change(onSuccess) { dao.moveMany(ids, name, System.currentTimeMillis()) }
 
     fun removeCategory(name: String, onSuccess: () -> Unit) = change(onSuccess = {
+        categoryDisplay.replace(name)
         if (category.value == name) category.value = "全部"
         onSuccess()
     }) { dao.removeCategory(name, System.currentTimeMillis()) }
 
     fun reorderCategories(names: List<String>, onFailure: () -> Unit) = viewModelScope.launch {
         try {
-            withContext(Dispatchers.IO) { dao.reorderCategories(names) }
+            withContext(Dispatchers.IO) { dao.reorderCategories(names - CategoryDisplay.builtIn.toSet()) }
+            categoryDisplay.reorder(names)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -142,6 +145,7 @@ class PhraseViewModel(app: Application) : AndroidViewModel(app) {
     fun renameCategory(oldName: String, name: String, onSuccess: () -> Unit) = viewModelScope.launch {
         try {
             withContext(Dispatchers.IO) { dao.renameCategory(oldName, name, System.currentTimeMillis()) }
+            categoryDisplay.replace(oldName, name)
             if (category.value == oldName) category.value = name
             onSuccess()
         } catch (e: CancellationException) {

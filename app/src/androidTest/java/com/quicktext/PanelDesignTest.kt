@@ -61,12 +61,7 @@ class PanelDesignTest {
             ui.takeScreenshot()!!.let{image->java.io.File(inst.targetContext.cacheDir,"panel-light.png").outputStream().use{image.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};image.recycle()}
             tap("筛选收藏");waitFor{node("收到，稍后回复")!=null && node("产品报价")==null}
             SystemClock.sleep(250)
-            if (ClipboardHistoryFeature.enabled) {
-                tap("筛选剪贴板");waitFor{node("剪贴板测试词条") != null && node("产品报价") == null}
-            } else {
-                assertNull(node("筛选剪贴板"))
-                assertNull(node("剪贴板测试词条"))
-            }
+            tap("筛选剪贴板");waitFor{node("剪贴板测试词条") != null && node("产品报价") == null}
             SystemClock.sleep(250)
             tap("筛选全部");waitFor{node("产品报价")!=null}
             waitFor { node("筛选界面预览") != null }

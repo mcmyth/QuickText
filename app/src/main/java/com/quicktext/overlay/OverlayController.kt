@@ -12,7 +12,6 @@ import android.os.Looper
 import android.content.res.Configuration
 import android.graphics.Rect
 import com.quicktext.ServiceRuntime
-import com.quicktext.ClipboardHistoryFeature
 import com.quicktext.RootAccess
 import com.quicktext.fill.SystemFillEngine
 import kotlin.math.abs
@@ -46,7 +45,9 @@ class OverlayController(private val context: Context, private val independent: B
     init {
         // 服务启动后提前订阅；打开、搜索和切换分类只使用内存中的最新快照。
         scope.launch {
-            combine(dao.categories(), dao.observe("", "全部")) { categories, phrases -> categories to phrases }
+            combine(dao.categories(), dao.observe("", "全部"), com.quicktext.CategoryDisplay.get(context).state) {
+                categories, phrases, layout -> layout.visible(layout.sorted(categories)) to phrases
+            }
                 .catch { if (it is CancellationException) throw it }
                 .collect { (categories, phrases) ->
                     cachedCategories = categories
@@ -54,7 +55,7 @@ class OverlayController(private val context: Context, private val independent: B
                     updatePanel?.invoke()
                 }
         }
-        if (ClipboardHistoryFeature.enabled) scope.launch {
+        scope.launch {
             dao.observe("", PhraseDao.CLIPBOARD).catch { if (it is CancellationException) throw it }
                 .collect { cachedClips = it; updatePanel?.invoke() }
         }
@@ -290,12 +291,13 @@ class OverlayController(private val context: Context, private val independent: B
             fun message(value:String,error:Boolean=false) {
                 status.text=value;status.setTextColor(if(error)color.error else color.muted);status.visibility=View.VISIBLE
             }
-            var activeCategory = if (!ClipboardHistoryFeature.enabled && category == PhraseDao.CLIPBOARD) "全部" else category
+            var activeCategory = category
             var renderedFilters: Pair<List<String>, String>? = null
-            fun load(selected: String) {
+            fun load(requested: String) {
                         if (panel !== frame) return
-                        activeCategory = selected
                         val categories = cachedCategories
+                        val selected = requested.takeIf { it in categories } ?: categories.firstOrNull() ?: "全部"
+                        activeCategory = selected
                         val query = search.text.toString().trim()
                         val source = if (selected == PhraseDao.CLIPBOARD) cachedClips else cachedPhrases
                         val phrases = source.filter {
@@ -307,9 +309,8 @@ class OverlayController(private val context: Context, private val independent: B
                         renderedFilters = categories to selected
                         filters.removeAllViews()
                         var selectedChip: View? = null
-                        val builtIn = if (ClipboardHistoryFeature.enabled) listOf("全部", "收藏", PhraseDao.CLIPBOARD) else listOf("全部", "收藏")
-                        (builtIn + categories + selected).distinct().forEach { name ->
-                            val label = if (name == PhraseDao.CLIPBOARD) "剪贴板" else if (ClipboardHistoryFeature.enabled && name == "剪贴板") "剪贴板（自定义）" else name
+                        categories.forEach { name ->
+                            val label = com.quicktext.CategoryDisplay.label(name)
                             val chip = text(label, 12, if (name == selected) color.accent else color.muted, name == selected).apply {
                                 gravity = Gravity.CENTER
                                 setPadding(dp(12), 0, dp(12), 0)
@@ -339,12 +340,21 @@ class OverlayController(private val context: Context, private val independent: B
                             addView(text(if (query.isNotEmpty()) "未找到匹配常用语" else if (selected == PhraseDao.CLIPBOARD) "暂无剪贴板记录" else "还没有常用语",14,color.text,true))
                         },LinearLayout.LayoutParams(-1,dp(96)))
                         phrases.forEach { phrase ->
+                            val titleLines = phrase.title.trim().lines()
+                            val preview = titleLines.first()
+                            val contentLines = phrase.content.trim().lines()
+                            val firstContentLine = contentLines.first().trimEnd()
+                            val shortened = titleLines.size > 1 || contentLines.size > 1 ||
+                                (preview.isNotEmpty() && firstContentLine.length > preview.length &&
+                                    firstContentLine.startsWith(preview))
+                            val displayTitle = if (shortened && !preview.endsWith("…") && !preview.endsWith("..."))
+                                "$preview…" else preview
                             val row=LinearLayout(context).apply {
                                 gravity=Gravity.CENTER_VERTICAL;setPadding(dp(12),0,dp(10),0)
                                 background=ripple(color.row,14,color.accent)
                                 contentDescription=phrase.title
                             }
-                            row.addView(text(phrase.title,14,color.text,true).apply {
+                            row.addView(text(displayTitle,14,color.text,true).apply {
                                 maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END
                             },LinearLayout.LayoutParams(0,-2,1f))
                             row.addView(ImageView(context).apply {

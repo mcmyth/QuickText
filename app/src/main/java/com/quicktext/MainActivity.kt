@@ -29,10 +29,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.ui.window.Dialog
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.input.pointer.pointerInput
@@ -83,23 +83,24 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (ClipboardHistoryFeature.enabled) clipboard.addPrimaryClipChangedListener(clipboardListener)
+        clipboard.addPrimaryClipChangedListener(clipboardListener)
     }
 
     override fun onStop() {
-        if (ClipboardHistoryFeature.enabled) clipboard.removePrimaryClipChangedListener(clipboardListener)
+        clipboard.removePrimaryClipChangedListener(clipboardListener)
         super.onStop()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (ClipboardHistoryFeature.enabled && hasFocus) readClipboard()
+        if (hasFocus) readClipboard()
     }
 
     private fun readClipboard() {
         if (!hasWindowFocus()) return
         val clip = clipboard.primaryClip ?: return
-        if (clip.itemCount == 0 || clip.description.label?.toString() == "QuickText Shell" ||
+        val label = clip.description.label?.toString().orEmpty()
+        if (clip.itemCount == 0 || label.startsWith("QuickText") ||
             clip.description.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true) return
         val text = clip.getItemAt(0).text?.toString() ?: return
         if (text == lastSeenClip) return
@@ -132,6 +133,7 @@ class MainActivity : ComponentActivity() {
         }, restore = { values -> if (values.isEmpty()) null else Phrase(values[0] as Long,values[1] as String,values[2] as String,values[3] as String,values[4] as Boolean,values[5] as Int,values[6] as Long) }) }
         var editing by rememberSaveable(stateSaver = phraseSaver) { mutableStateOf<Phrase?>(null) }
         var testing by rememberSaveable { mutableStateOf(false) }
+        var managingCategories by rememberSaveable { mutableStateOf(false) }
         val service by ServiceRuntime.state.collectAsStateWithLifecycle()
         val modePrefs = remember { getSharedPreferences("fill_mode", MODE_PRIVATE) }
         var mode by remember { mutableStateOf(ServiceRuntime.selectedMode(this@MainActivity)) }
@@ -251,25 +253,33 @@ class MainActivity : ComponentActivity() {
             mode == "无障碍" && authorized -> ModeState.Pending
             else -> ModeState.Inactive
         }
-        BackHandler(enabled = editing != null || testing) { editing = null; testing = false }
+        BackHandler(enabled = editing != null || testing || managingCategories) {
+            editing = null
+            testing = false
+            managingCategories = false
+        }
         Scaffold(
             snackbarHost = { SnackbarHost(snackbar) },
             bottomBar = {
-                if (editing == null && !testing) NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
+                if (editing == null && !testing && !managingCategories) NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
                     NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = { Icon(Icons.AutoMirrored.Filled.List, null) }, label = { Text("常用语") })
                     NavigationBarItem(selected = tab == 1, onClick = { tab = 1 }, icon = { Icon(Icons.Default.Settings, null) }, label = { Text("设置") })
                 }
             },
             floatingActionButton = {
-                if (tab == 0 && editing == null && !testing) ExtendedFloatingActionButton(onClick = { editing = Phrase("", "", "全部", false) }, icon = { Icon(Icons.Default.Add, null) }, text = { Text("新增常用语") }, modifier = Modifier.zIndex(2f).clearAndSetSemantics {
+                if (tab == 0 && editing == null && !testing && !managingCategories) ExtendedFloatingActionButton(onClick = { editing = Phrase("", "", "全部", false) }, icon = { Icon(Icons.Default.Add, null) }, text = { Text("新增常用语") }, modifier = Modifier.zIndex(2f).clearAndSetSemantics {
                     contentDescription = "新增常用语"; role = Role.Button
                     onClick { editing = Phrase("", "", "全部", false); true }
                 })
             }
         ) { padding ->
-            val route = if (editing != null) 2 else if (testing) 3 else tab
+            val route = if (editing != null) 2 else if (testing) 3 else if (managingCategories) 4 else tab
             AnimatedContent(targetState = route, transitionSpec = {
-                (fadeIn(tween(160)) + slideInHorizontally(tween(160)) { it / 24 }) togetherWith fadeOut(tween(120))
+                if (initialState == 4 || targetState == 4) {
+                    (fadeIn(tween(150)) togetherWith ExitTransition.None).using(null)
+                } else {
+                    (fadeIn(tween(160)) + slideInHorizontally(tween(160)) { it / 24 }) togetherWith fadeOut(tween(120))
+                }
             }, label = "页面切换", modifier = Modifier.padding(padding).fillMaxSize()) { page ->
                 when (page) {
                     2 -> editing?.let { p -> Editor(p, editorCategories, onBack = { editing = null }, onDelete = { vm.delete(p) { editing = null } }, onSave = { title, content, category, favorite ->
@@ -278,7 +288,9 @@ class MainActivity : ComponentActivity() {
                     3 -> TestPage(vm, onBack = { testing = false })
                     1 -> SettingsPage(status, modeState, service, vm, mode, ::selectMode,
                         independent, rootReady, moduleActive, overlayService, onTest = { testing = true })
-                    else -> Phrases(vm, status, modeState, onSetup = { tab = 1 }, onEdit = { editing = it })
+                    else -> Phrases(vm, status, modeState, managingCategories = page == 4,
+                        onManageCategories = { managingCategories = it },
+                        onSetup = { tab = 1 }, onEdit = { editing = it })
                 }
             }
         }
@@ -288,6 +300,8 @@ class MainActivity : ComponentActivity() {
         vm: PhraseViewModel,
         status: String,
         modeState: ModeState,
+        managingCategories: Boolean,
+        onManageCategories: (Boolean) -> Unit,
         onSetup: () -> Unit,
         onEdit: (Phrase) -> Unit
     ) {
@@ -295,10 +309,15 @@ class MainActivity : ComponentActivity() {
         val query by vm.query.collectAsStateWithLifecycle()
         val category by vm.category.collectAsStateWithLifecycle()
         val categories by vm.categories.collectAsStateWithLifecycle()
+        val layout by vm.categoryDisplay.state.collectAsStateWithLifecycle()
+        val sortedCategories = layout.sorted(categories)
+        val visibleCategories = layout.visible(sortedCategories)
+        LaunchedEffect(category, visibleCategories) {
+            if (category !in visibleCategories) visibleCategories.firstOrNull()?.let { vm.category.value = it }
+        }
         var selectedIds by remember(category, query) { mutableStateOf(setOf<Long>()) }
         var confirming by remember(category, query) { mutableStateOf(false) }
         var moving by remember(category, query) { mutableStateOf(false) }
-        var managingCategories by rememberSaveable { mutableStateOf(false) }
         var renaming by rememberSaveable { mutableStateOf<String?>(null) }
         var removingCategory by rememberSaveable { mutableStateOf<String?>(null) }
         var newCategoryName by rememberSaveable { mutableStateOf("") }
@@ -313,8 +332,10 @@ class MainActivity : ComponentActivity() {
             moving = false
             vm.moveMany(selectedIds.toList(), name) { selectedIds = emptySet() }
         }
-        if (managingCategories && renaming == null && removingCategory == null) {
-            CategoryManager(categories, onDismiss = { managingCategories = false }, onRename = { name ->
+        if (managingCategories) {
+            CategoryManager(sortedCategories, visibleCategories.toSet(),
+                onVisibility = { name, visible -> vm.categoryDisplay.setVisible(name, visible, sortedCategories) },
+                onDismiss = { onManageCategories(false) }, onRename = { name ->
                 newCategoryName = name
                 renaming = name
             }, onRemove = { removingCategory = it }, onReorder = vm::reorderCategories)
@@ -358,6 +379,7 @@ class MainActivity : ComponentActivity() {
                 dismissButton = { TextButton(onClick = { renaming = null }) { Text("取消") } }
             )
         }
+        if (managingCategories) return
         if (confirming) AlertDialog(
             onDismissRequest = { confirming = false },
             title = { Text("删除 ${selectedIds.size} 条常用语？") },
@@ -393,13 +415,12 @@ class MainActivity : ComponentActivity() {
                 trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { vm.query.value = "" }) { Icon(Icons.Default.Close, "清空搜索") } }, shape = RoundedCornerShape(18.dp))
             Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val builtIn = if (ClipboardHistoryFeature.enabled) listOf("全部", "收藏", PhraseDao.CLIPBOARD) else listOf("全部", "收藏")
-                    (builtIn + categories).forEach { item ->
+                    visibleCategories.forEach { item ->
                         FilterChip(selected = category == item, onClick = { vm.category.value = item },
-                            label = { Text(if (item == PhraseDao.CLIPBOARD) "剪贴板" else if (ClipboardHistoryFeature.enabled && item == "剪贴板") "剪贴板（自定义）" else item) })
+                            label = { Text(CategoryDisplay.label(item)) })
                     }
                 }
-                IconButton(onClick = { managingCategories = true }) { Icon(Icons.Default.Settings, "分类管理") }
+                IconButton(onClick = { onManageCategories(true) }) { Icon(Icons.Default.Settings, "分类管理") }
             }
             if (selectionMode) Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { selectedIds = emptySet() }) { Icon(Icons.Default.Close, "退出多选") }
@@ -509,6 +530,8 @@ class MainActivity : ComponentActivity() {
     }
     @Composable private fun CategoryManager(
         categories: List<String>,
+        visibleCategories: Set<String>,
+        onVisibility: (String, Boolean) -> Unit,
         onDismiss: () -> Unit,
         onRename: (String) -> Unit,
         onRemove: (String) -> Unit,
@@ -526,42 +549,54 @@ class MainActivity : ComponentActivity() {
                 savingOrder = false
             }
         }
-        Dialog(onDismissRequest = onDismiss) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
             Surface(
-                shape = MaterialTheme.shapes.extraLarge,
-                color = MaterialTheme.colorScheme.surfaceContainerHigh
+                modifier = Modifier.widthIn(max = 640.dp).fillMaxSize(),
+                color = MaterialTheme.colorScheme.background
             ) {
-                Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f).padding(start = 8.dp)) {
-                            Text("分类管理", style = MaterialTheme.typography.headlineSmall)
-                            Text("${categories.size} 个自定义分类", style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Column(Modifier.fillMaxSize()) {
+                    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(start = 12.dp, end = 20.dp, top = 8.dp, bottom = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilledTonalIconButton(onClick = onDismiss) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回常用语")
+                            }
+                            Text("分类管理", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                         }
-                        IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "关闭分类管理") }
                     }
-                    Spacer(Modifier.height(16.dp))
+                    Text(
+                        "拖动左侧手柄排序，点眼睛切换显示",
+                        Modifier.padding(start = 24.dp, end = 24.dp, top = 16.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     if (categories.isEmpty()) {
                         Text("暂无自定义分类，可在编辑词条时添加。",
                             Modifier.padding(horizontal = 8.dp, vertical = 16.dp),
                             style = MaterialTheme.typography.bodyMedium)
                     } else {
-                        LazyColumn(Modifier.heightIn(max = 360.dp), state = listState,
-                            contentPadding = PaddingValues(6.dp),
+                        LazyColumn(Modifier.weight(1f), state = listState,
+                            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 24.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(reordered ?: categories, key = { it }) { name ->
+                            val rows = reordered ?: categories
+                            items(rows.size, key = { rows[it] }) { index ->
+                                val name = rows[index]
                                 val lifted = dragging == name
                                 var pressed by remember { mutableStateOf(false) }
                                 val rowColor by animateColorAsState(
-                                    if (pressed || lifted) MaterialTheme.colorScheme.surfaceContainerHighest
-                                    else MaterialTheme.colorScheme.surfaceContainerLow,
+                                    if (pressed || lifted) MaterialTheme.colorScheme.primaryContainer
+                                    else MaterialTheme.colorScheme.surfaceContainer,
                                     tween(100), label = "分类按压"
                                 )
-                                val scale by animateFloatAsState(if (lifted) 1.035f else 1f, tween(150), label = "分类抬起")
+                                val scale by animateFloatAsState(if (lifted) 1.015f else 1f, tween(150), label = "分类抬起")
                                 val shadow by animateDpAsState(if (lifted) 12.dp else 0.dp, tween(150), label = "分类阴影")
                                 val translation by animateFloatAsState(if (lifted) offset else 0f,
                                     if (lifted) snap() else tween(160), label = "分类归位")
                                 val shape = MaterialTheme.shapes.medium
+                                val canRename = name !in CategoryDisplay.builtIn
                                 Surface(shape = shape, color = rowColor,
                                     modifier = Modifier.zIndex(if (lifted) 1f else 0f)
                                         .animateItem(placementSpec = if (lifted) null else androidx.compose.animation.core.spring())
@@ -572,9 +607,11 @@ class MainActivity : ComponentActivity() {
                                             scaleY = scale
                                             translationY = if (lifted) offset else translation
                                         }) {
-                                    Row(Modifier.fillMaxWidth().padding(end = 4.dp),
+                                    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                                        .clickable(enabled = canRename, onClickLabel = "重命名") { onRename(name) }
+                                        .padding(horizontal = 4.dp),
                                         verticalAlignment = Alignment.CenterVertically) {
-                                        if (categories.size > 1) Icon(Icons.AutoMirrored.Filled.List, "长按拖动 $name",
+                                        if (categories.size > 1) Icon(Icons.AutoMirrored.Filled.List, "拖动排序 ${CategoryDisplay.label(name)}",
                                             modifier = Modifier.size(44.dp).pointerInput(name) {
                                                 awaitEachGesture {
                                                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
@@ -588,7 +625,7 @@ class MainActivity : ComponentActivity() {
                                                     }
                                                 }
                                             }.pointerInput(name, categories) {
-                                                detectDragGesturesAfterLongPress(
+                                                detectDragGestures(
                                                     onDragStart = {
                                                         if (!savingOrder) {
                                                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -628,10 +665,10 @@ class MainActivity : ComponentActivity() {
                                                                 val center = current.offset + current.size / 2f + offset
                                                                 val target = visible.firstOrNull {
                                                                     it.key != name && center >= it.offset && center <= it.offset + it.size &&
-                                                                        if (it.index > from) center >= it.offset + it.size / 2f else center <= it.offset + it.size / 2f
+                                                                        if (it.index > current.index) center >= it.offset + it.size / 2f else center <= it.offset + it.size / 2f
                                                                 }
                                                                 if (target != null) {
-                                                                    val newTop = if (target.index > from) target.offset + target.size - current.size else target.offset
+                                                                    val newTop = if (target.index > current.index) target.offset + target.size - current.size else target.offset
                                                                     reordered = names.toMutableList().apply { add(target.index, removeAt(from)) }
                                                                     offset -= newTop - current.offset
                                                                 }
@@ -641,14 +678,48 @@ class MainActivity : ComponentActivity() {
                                                 )
                                             }.padding(10.dp), tint = MaterialTheme.colorScheme.outline)
                                         else Spacer(Modifier.width(12.dp))
-                                        Text(name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+                                        val label = CategoryDisplay.label(name)
+                                        val visible = name in visibleCategories
+                                        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
+                                            color = if (visible) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                        IconButton(onClick = { onRename(name) }) {
-                                            Icon(Icons.Default.Edit, "重命名 $name")
+                                        if (canRename) {
+                                            IconButton(onClick = { onRename(name) }) {
+                                                Icon(Icons.Default.Edit, "重命名 $label", Modifier.size(20.dp))
+                                            }
+                                            IconButton(onClick = { onRemove(name) }) {
+                                                Icon(Icons.Default.Delete, "删除 $label", Modifier.size(20.dp),
+                                                    tint = MaterialTheme.colorScheme.error)
+                                            }
                                         }
-                                        IconButton(onClick = { onRemove(name) }) {
-                                            Icon(Icons.Default.Delete, "删除 $name",
-                                                tint = MaterialTheme.colorScheme.error)
+                                        IconToggleButton(
+                                            checked = visible,
+                                            onCheckedChange = { onVisibility(name, it) },
+                                            enabled = !visible || visibleCategories.size > 1,
+                                            modifier = Modifier.semantics {
+                                                contentDescription = if (visible) "隐藏 $label" else "显示 $label"
+                                            }
+                                        ) {
+                                            val tint = LocalContentColor.current
+                                            androidx.compose.foundation.Canvas(Modifier.size(20.dp)) {
+                                                val w = size.width
+                                                val h = size.height
+                                                val outline = androidx.compose.ui.graphics.Path().apply {
+                                                    moveTo(w * .08f, h * .5f)
+                                                    cubicTo(w * .3f, h * .13f, w * .7f, h * .13f, w * .92f, h * .5f)
+                                                    cubicTo(w * .7f, h * .87f, w * .3f, h * .87f, w * .08f, h * .5f)
+                                                    close()
+                                                }
+                                                val stroke = 1.6.dp.toPx()
+                                                drawPath(outline, tint, style = androidx.compose.ui.graphics.drawscope.Stroke(stroke))
+                                                drawCircle(tint, radius = w * .115f)
+                                                if (!visible) drawLine(
+                                                    tint,
+                                                    androidx.compose.ui.geometry.Offset(w * .13f, h * .13f),
+                                                    androidx.compose.ui.geometry.Offset(w * .87f, h * .87f),
+                                                    stroke, androidx.compose.ui.graphics.StrokeCap.Round
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -773,7 +844,7 @@ class MainActivity : ComponentActivity() {
         }
         val clipLimit by vm.clipboardLimit.collectAsStateWithLifecycle()
         var limitEditor by rememberSaveable { mutableStateOf<String?>(null) }
-        limitEditor?.takeIf { ClipboardHistoryFeature.enabled }?.let { draft ->
+        limitEditor?.let { draft ->
             val valid = draft.toIntOrNull()?.takeIf { it in 1..1000 }
             AlertDialog(onDismissRequest = { limitEditor = null }, title = { Text("剪贴板记录上限") },
                 text = {
@@ -902,7 +973,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            if (ClipboardHistoryFeature.enabled) item {
+            item {
                 Card(onClick = { limitEditor = clipLimit.toString() }, modifier = Modifier.fillMaxWidth()) {
                     ListItem(headlineContent = { Text("剪贴板记录上限") },
                         supportingContent = { Text("打开 QuickText 时记录当前复制的文字") },
