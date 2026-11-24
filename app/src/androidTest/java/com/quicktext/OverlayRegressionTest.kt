@@ -58,7 +58,12 @@ class OverlayRegressionTest {
         val dao = QuickTextDatabase.get(inst.targetContext).phraseDao()
         phrase.id = dao.insert(phrase)
         val activity = inst.startActivitySync(Intent(inst.targetContext, FillTestActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as FillTestActivity
+        val testRoot = InstrumentationRegistry.getArguments().getString("root") == "true"
+        val oldRoot = RootAccess.enabled(inst.targetContext)
+        val clipboard = activity.getSystemService(android.content.ClipboardManager::class.java)
+        var originalClip: android.content.ClipData? = null
         try {
+            RootAccess.setEnabled(inst.targetContext, testRoot)
             inst.runOnMainSync {
                 activity.editor.requestFocus(); activity.editor.setSelection(1)
                 val ime = activity.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
@@ -66,6 +71,10 @@ class OverlayRegressionTest {
             }
             waitFor { ui.windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
             SystemClock.sleep(500)
+            if (testRoot) inst.runOnMainSync {
+                originalClip = clipboard.primaryClip
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Root regression", "原有剪贴板"))
+            }
             inst.runOnMainSync { QuickTextAccessibilityService.overlay!!.showPanel("回归测试") }
             tap("QuickText 入口")
             waitFor { locate("搜索常用语") == null }
@@ -82,6 +91,32 @@ class OverlayRegressionTest {
                 assertTrue(activity.editor.hasFocus())
             }
             assertTrue("填充后输入法仍可见", ui.windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD })
+            if (testRoot) {
+                waitFor {
+                    var restored = false
+                    inst.runOnMainSync {
+                        restored = activity.hasWindowFocus() && clipboard.primaryClip?.getItemAt(0)?.text?.toString() == "原有剪贴板"
+                    }
+                    restored
+                }
+                inst.runOnMainSync {
+                    activity.editor.setText("甲乙丙")
+                    activity.editor.setSelection(1, 2)
+                    QuickTextAccessibilityService.overlay!!.showPanel("回归测试")
+                }
+                tap("回归测试词条")
+                try {
+                    waitFor { locate("搜索常用语") == null }
+                } catch (failure: AssertionError) {
+                    throw AssertionError("第二次 Root 填充后面板未关闭，服务提示：${QuickTextAccessibilityService.instance?.lastFailure.orEmpty()}", failure)
+                }
+                inst.runOnMainSync {
+                    assertEquals("甲${phrase.content}丙", activity.editor.text.toString())
+                    assertEquals(1 + phrase.content.length, activity.editor.selectionStart)
+                    assertEquals("原有剪贴板", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+                }
+                return
+            }
             inst.runOnMainSync {
                 activity.editor.setText("甲乙")
                 activity.editor.setSelection(1)
@@ -168,6 +203,14 @@ class OverlayRegressionTest {
             assertTrue(external.isFocused)
             assertEquals(1 + phrase.content.length, external.textSelectionStart)
             assertTrue(ui.windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD })
-        } finally { dao.delete(phrase); inst.runOnMainSync { QuickTextAccessibilityService.overlay?.hidePanel(); activity.finish() } }
+        } finally {
+            RootAccess.setEnabled(inst.targetContext, oldRoot)
+            dao.delete(phrase)
+            inst.runOnMainSync {
+                QuickTextAccessibilityService.overlay?.hidePanel()
+                if (testRoot && activity.hasWindowFocus()) originalClip?.let(clipboard::setPrimaryClip) ?: clipboard.clearPrimaryClip()
+                activity.finish()
+            }
+        }
     }
 }

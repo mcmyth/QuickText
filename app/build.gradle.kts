@@ -15,8 +15,8 @@ android {
         applicationId = "com.quicktext"
         minSdk = 28
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.1.1"
+        versionCode = 18
+        versionName = "1.5.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -49,6 +49,7 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation("androidx.compose.material:material-icons-core")
     debugImplementation(libs.androidx.compose.ui.tooling)
+    compileOnly("io.github.libxposed:api:102.0.0")
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
     annotationProcessor(libs.androidx.room.compiler)

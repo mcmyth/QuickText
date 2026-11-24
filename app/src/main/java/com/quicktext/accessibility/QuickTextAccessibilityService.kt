@@ -7,6 +7,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.quicktext.overlay.OverlayController
+import com.quicktext.RootAccess
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -106,6 +107,52 @@ class QuickTextAccessibilityService : AccessibilityService() {
         val fresh = describe(node)
         return fresh.window == original.window && fresh.path == original.path && -1 !in fresh.path
     }
+
+    /** Root 粘贴只对本次打开面板时捕获的同一个非密码输入框生效。 */
+    internal suspend fun fillWithRoot(text: String, stageClipboard: suspend () -> Boolean, shouldContinue: suspend () -> Boolean): Boolean =
+        withContext(Dispatchers.IO) {
+            lastFailure = ""
+            val input = trackedCopy()?.takeIf { refreshFocused(it) }
+                ?: return@withContext fail("无法确认原输入框，未执行 Root 粘贴")
+            fun currentText() = if (input.isShowingHintText) "" else input.text?.toString().orEmpty()
+            fun selection(value: String): Pair<Int, Int>? {
+                val start = input.textSelectionStart
+                val end = input.textSelectionEnd
+                if (value.isEmpty() && start < 0 && end < 0) return 0 to 0
+                return (start to end).takeIf {
+                    start in 0..value.length && end in 0..value.length &&
+                        listOf(start, end).none { i ->
+                            i > 0 && i < value.length && value[i - 1].isHighSurrogate() && value[i].isLowSurrogate()
+                        }
+                }
+            }
+            val original = currentText()
+            val selected = selection(original)
+                ?: return@withContext fail("无法确认光标或选区，未执行 Root 粘贴")
+            if (!stageClipboard()) return@withContext fail("无法安全准备剪贴板，未执行 Root 粘贴")
+            var restored = false
+            for (attempt in 1..6) {
+                if (refreshFocused(input) && currentText() == original && selection(original) == selected) {
+                    restored = true
+                    break
+                }
+                delay(35)
+            }
+            if (!restored || !refreshFocused(input) || currentText() != original || selection(original) != selected)
+                return@withContext fail("输入框或光标已改变，未执行 Root 粘贴")
+            val left = minOf(selected.first, selected.second)
+            val right = maxOf(selected.first, selected.second)
+            val expected = original.replaceRange(left, right, text)
+            val caret = left + text.length
+            if (!shouldContinue()) return@withContext false
+            if (!RootAccess.paste()) return@withContext fail("Root 粘贴未确认，请检查授权和输入框")
+            repeat(8) {
+                if (refreshFocused(input) && currentText() == expected && selection(expected) == (caret to caret))
+                    return@withContext true
+                delay(40)
+            }
+            fail("Root 粘贴结果未确认，请先检查原输入框")
+        }
     suspend fun fill(text: String): Boolean = withContext(Dispatchers.IO) {
         lastFailure = ""
         var node: AccessibilityNodeInfo? = null
@@ -193,7 +240,13 @@ class QuickTextAccessibilityService : AccessibilityService() {
         }
         true
     }
-    override fun onServiceConnected() { instance = this; overlay?.removeAll(); com.quicktext.ServiceRuntime.connected(true); overlay = OverlayController(this).also { it.showHandle() } }
+    override fun onServiceConnected() {
+        instance = this
+        stopService(android.content.Intent(this, com.quicktext.overlay.IndependentOverlayService::class.java))
+        overlay?.removeAll()
+        com.quicktext.ServiceRuntime.connected(true)
+        overlay = OverlayController(this).also { it.showHandle() }
+    }
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_FOCUSED,

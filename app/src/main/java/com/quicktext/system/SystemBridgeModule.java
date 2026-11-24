@@ -1,0 +1,289 @@
+package com.quicktext.system;
+
+import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.os.Build;
+import android.os.SystemClock;
+import io.github.libxposed.api.XposedModule;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+
+/**
+ * System-server bridge bundled into the main QuickText APK.
+ *
+ * The class and package intentionally differ from earlier development module entries so LSPosed
+ * cannot resolve a cached legacy implementation after the one-time reinstall.
+ */
+public final class SystemBridgeModule extends XposedModule {
+    private static final String ACTION = "com.quicktext.LSPOSED_SYSTEM_FILL";
+    private static final String PERMISSION = "com.quicktext.permission.SYSTEM_FILL";
+    private static final int MAX_TEXT_LENGTH = 32_768;
+    private static Context systemContext;
+    private static BroadcastReceiver systemReceiver;
+    private static volatile ClassLoader systemServerLoader;
+    private static volatile Object inputMethodManagerService;
+    private static volatile Object currentInputConnection;
+    private static volatile boolean inputHookInstalled;
+
+    @Override
+    public void onSystemServerStarting(SystemServerStartingParam param) {
+        systemServerLoader = param.getClassLoader();
+        installInputServiceHook(systemServerLoader);
+        startBridge(param.getClassLoader());
+    }
+
+    @Override
+    public boolean onHotReloading(HotReloadingParam param) {
+        unregisterBridge();
+        return true;
+    }
+
+    @Override
+    public void onHotReloaded(HotReloadedParam param) {
+        if (param.isSystemServer()) {
+            ClassLoader loader = SystemBridgeModule.class.getClassLoader();
+            startBridge(loader);
+        }
+    }
+
+    private void installInputServiceHook(ClassLoader loader) {
+        if (loader == null || inputHookInstalled) return;
+        String className = Build.VERSION.SDK_INT >= 29
+            ? "com.android.server.inputmethod.InputMethodManagerService"
+            : "com.android.server.InputMethodManagerService";
+        try {
+            Class<?> serviceClass = Class.forName(className, false, loader);
+            int hooked = 0;
+            for (Constructor<?> constructor : serviceClass.getDeclaredConstructors()) {
+                hook(constructor).intercept(chain -> {
+                    Object result = chain.proceed();
+                    inputMethodManagerService = chain.getThisObject();
+                    android.util.Log.i("QuickTextSystemBridge", "InputMethodManagerService captured");
+                    return result;
+                });
+                hooked++;
+            }
+            for (Method method : serviceClass.getDeclaredMethods()) {
+                int connectionArg = inputConnectionArgument(method.getParameterTypes());
+                if ("startInputUncheckedLocked".equals(method.getName()) && connectionArg >= 0) {
+                    int argumentIndex = connectionArg;
+                    hook(method).intercept(chain -> {
+                        currentInputConnection = chain.getArg(argumentIndex);
+                        return chain.proceed();
+                    });
+                    hooked++;
+                }
+                if (!"setImeWindowStatusLocked".equals(method.getName())) continue;
+                hook(method).intercept(chain -> {
+                    inputMethodManagerService = chain.getThisObject();
+                    return chain.proceed();
+                });
+                hooked++;
+            }
+            inputHookInstalled = hooked > 0;
+            android.util.Log.i(
+                "QuickTextSystemBridge",
+                "InputMethodManagerService hooks=" + hooked
+            );
+        } catch (Throwable failure) {
+            android.util.Log.e("QuickTextSystemBridge", "Unable to hook input service", failure);
+        }
+    }
+
+    private static int inputConnectionArgument(Class<?>[] types) {
+        for (int index = 0; index < types.length; index++) {
+            String name = types[index].getName();
+            if (name.endsWith("IInputContext")
+                || name.endsWith("IRemoteInputConnection")) return index;
+        }
+        return -1;
+    }
+
+    private void startBridge(ClassLoader loader) {
+        if (loader == null) return;
+        Thread thread = new Thread(() -> {
+            for (int attempt = 0; attempt < 600; attempt++) {
+                Context context = systemContext(loader);
+                if (context != null) {
+                    ClassLoader serverLoader = systemServerLoader;
+                    if (serverLoader != null) installInputServiceHook(serverLoader);
+                    if (registerBridge(context)) return;
+                }
+                SystemClock.sleep(200);
+            }
+            android.util.Log.e("QuickTextSystemBridge", "Timed out waiting for system context");
+        }, "QuickTextSystemBridgeInit");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private static Context systemContext(ClassLoader loader) {
+        try {
+            Class<?> activityThread = Class.forName("android.app.ActivityThread", false, loader);
+            Method current = activityThread.getDeclaredMethod("currentActivityThread");
+            current.setAccessible(true);
+            Object thread = current.invoke(null);
+            if (thread == null) return null;
+            ClassLoader serverLoader = thread.getClass().getClassLoader();
+            if (serverLoader != null) systemServerLoader = serverLoader;
+            Method getSystemContext = activityThread.getDeclaredMethod("getSystemContext");
+            getSystemContext.setAccessible(true);
+            Object context = getSystemContext.invoke(thread);
+            return context instanceof Context ? (Context) context : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean registerBridge(Context context) {
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context source, Intent intent) {
+                if (!ACTION.equals(intent.getAction())
+                    || SystemClock.elapsedRealtime() > intent.getLongExtra("expires", 0)) return;
+                PendingResult pending = goAsync();
+                new Thread(() -> {
+                    int code = Activity.RESULT_CANCELED;
+                    String result = null;
+                    try {
+                        String text = intent.getStringExtra("text");
+                        if (text != null && !text.isEmpty() && text.length() <= MAX_TEXT_LENGTH
+                            && commitCurrentText(text)) {
+                            code = Activity.RESULT_OK;
+                            result = "ok";
+                        }
+                    } catch (Throwable failure) {
+                        android.util.Log.e("QuickTextSystemBridge", "System paste failed", failure);
+                    } finally {
+                        pending.setResultCode(code);
+                        pending.setResultData(result);
+                        pending.finish();
+                    }
+                }, "QuickTextSystemPaste").start();
+            }
+        };
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(
+                    receiver,
+                    new IntentFilter(ACTION),
+                    PERMISSION,
+                    null,
+                    Context.RECEIVER_EXPORTED
+                );
+            } else {
+                context.registerReceiver(receiver, new IntentFilter(ACTION), PERMISSION, null);
+            }
+            systemContext = context;
+            systemReceiver = receiver;
+            android.util.Log.i("QuickTextSystemBridge", "Single-APK system bridge ready");
+            return true;
+        } catch (Throwable failure) {
+            return false;
+        }
+    }
+
+    private static void unregisterBridge() {
+        Context context = systemContext;
+        BroadcastReceiver receiver = systemReceiver;
+        systemContext = null;
+        systemReceiver = null;
+        inputMethodManagerService = null;
+        if (context == null || receiver == null) return;
+        try {
+            context.unregisterReceiver(receiver);
+        } catch (Throwable ignored) {
+            // System server may already be shutting down.
+        }
+    }
+
+    private static boolean commitCurrentText(String text) {
+        try {
+            Object inputContext = currentInputConnection;
+            Object service = inputMethodManagerService;
+            if (inputContext == null && service != null) {
+                try {
+                    inputContext = getField(service.getClass(), "mCurInputContext", service);
+                } catch (NoSuchFieldException ignored) {
+                    // Android 17 moved the connection into UserData.
+                }
+            }
+            if (inputContext == null) {
+                android.util.Log.w("QuickTextSystemBridge", "Current input connection is null");
+                return false;
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                Object header = commandHeader(inputContext.getClass().getClassLoader());
+                invokeNamed(inputContext, "finishComposingText", 1, header);
+                return invokeCommit(inputContext, 3, header, text, 1);
+            }
+            invokeNamed(inputContext, "finishComposingText", 0);
+            return invokeCommit(inputContext, 2, text, 1);
+        } catch (Throwable failure) {
+            android.util.Log.e("QuickTextSystemBridge", "commitText failed", failure);
+            return false;
+        }
+    }
+
+    private static Object getField(Class<?> type, String name, Object target) throws Exception {
+        Class<?> current = type;
+        while (current != null) {
+            try {
+                Field field = current.getDeclaredField(name);
+                field.setAccessible(true);
+                return field.get(target);
+            } catch (NoSuchFieldException ignored) {
+                current = current.getSuperclass();
+            }
+        }
+        throw new NoSuchFieldException(name);
+    }
+
+    private static Object commandHeader(ClassLoader loader) throws Exception {
+        Class<?> type = Class.forName(
+            "com.android.internal.inputmethod.InputConnectionCommandHeader",
+            true,
+            loader
+        );
+        Constructor<?> constructor = type.getDeclaredConstructor(int.class);
+        constructor.setAccessible(true);
+        return constructor.newInstance(0);
+    }
+
+    private static Object invokeNamed(
+        Object target,
+        String name,
+        int parameterCount,
+        Object... arguments
+    ) throws Exception {
+        for (Method method : target.getClass().getMethods()) {
+            if (!name.equals(method.getName()) || method.getParameterCount() != parameterCount) continue;
+            method.setAccessible(true);
+            return method.invoke(target, arguments);
+        }
+        throw new NoSuchMethodException(
+            target.getClass().getName() + "." + name + "/" + parameterCount
+        );
+    }
+
+    private static boolean invokeCommit(
+        Object target,
+        int parameterCount,
+        Object... arguments
+    ) throws Exception {
+        for (Method method : target.getClass().getMethods()) {
+            if (!"commitText".equals(method.getName())
+                || method.getParameterCount() != parameterCount) continue;
+            method.setAccessible(true);
+            Object result = method.invoke(target, arguments);
+            return method.getReturnType() == void.class || Boolean.TRUE.equals(result);
+        }
+        throw new NoSuchMethodException(
+            target.getClass().getName() + ".commitText/" + parameterCount
+        );
+    }
+}

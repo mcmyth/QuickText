@@ -1,6 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
+    <permission android:name="com.quicktext.permission.LSPOSED_FILL"
+        android:protectionLevel="signature"/>
+    <permission android:name="com.quicktext.permission.SYSTEM_FILL"
+        android:protectionLevel="signature"/>
+    <uses-permission android:name="com.quicktext.permission.LSPOSED_FILL"/>
+    <uses-permission android:name="com.quicktext.permission.SYSTEM_FILL"/>
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
 
     <application
         android:allowBackup="true"
@@ -8,6 +17,7 @@
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:description="@string/xposed_module_description"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.快捷填充">
@@ -20,6 +30,11 @@
             android:label="QuickText 自动填充" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
             <meta-data android:name="android.accessibilityservice" android:resource="@xml/accessibility_service_config"/>
+        </service>
+        <service android:name=".overlay.IndependentOverlayService" android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-enabled QuickText floating phrase panel"/>
         </service>
         <receiver android:name=".receiver.CommandReceiver" android:exported="true">
             <intent-filter><action android:name="com.quicktext.COMMAND"/></intent-filter>

@@ -1,3 +1,7 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<permission android:name="com.quicktext.permission.XPOSED_FIXTURE" android:protectionLevel="signature"/>
+<uses-permission android:name="com.quicktext.permission.XPOSED_FIXTURE"/>
+<queries><package android:name="com.quicktext.test"/></queries>
+<application>
     <activity android:name="com.quicktext.FillTestActivity" android:exported="true" />
 </application></manifest>

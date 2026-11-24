@@ -17,6 +17,13 @@ class PhraseViewModel(app: Application) : AndroidViewModel(app) {
     private val resolver = app.contentResolver
     val backupBusy = MutableStateFlow(false)
     val backupFeedback = MutableStateFlow<String?>(null)
+    internal val rootStatus = MutableStateFlow(RootStatus.UNCHECKED)
+
+    internal fun requestRoot() {
+        if (rootStatus.value == RootStatus.CHECKING) return
+        rootStatus.value = RootStatus.CHECKING
+        viewModelScope.launch { rootStatus.value = RootAccess.request() }
+    }
 
     fun exportBackup(uri: Uri) = runBackup("导出") {
         val count = resolver.openOutputStream(uri, "wt")?.use(backup::exportTo)
