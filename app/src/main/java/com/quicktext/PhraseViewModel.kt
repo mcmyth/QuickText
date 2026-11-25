@@ -86,9 +86,12 @@ class PhraseViewModel(app: Application) : AndroidViewModel(app) {
     val categories = dao.categories()
         .catch { error.value = "读取分类失败，请重试"; emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-    val phrases = combine(query, category) { q, c -> q to c }.flatMapLatest { dao.observe(it.first, it.second) }
-        .catch { error.value = "读取常用语失败，请重试"; emit(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    data class PhraseList(val category: String, val items: List<Phrase>)
+
+    val phraseList = combine(query, category) { q, c -> q to c }.flatMapLatest { (q, c) ->
+        dao.observe(q, c).map { PhraseList(c, it) }
+            .catch { error.value = "读取常用语失败，请重试"; emit(PhraseList(c, emptyList())) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PhraseList("全部", emptyList()))
     fun save(id: Long, title: String, content: String, category: String, favorite: Boolean, onSaved: () -> Unit = {}) {
         if (saving.value) return
         saving.value = true

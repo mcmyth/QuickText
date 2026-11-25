@@ -322,13 +322,16 @@ public final class SystemBridgeModule extends XposedModule {
                     String result = null;
                     try {
                         String text = intent.getStringExtra("text");
-                        if (text != null && !text.isEmpty() && text.length() <= MAX_TEXT_LENGTH
-                            && commitCurrentText(text)) {
+                        boolean succeeded = intent.getBooleanExtra("back", false)
+                            ? sendBack()
+                            : text != null && !text.isEmpty() && text.length() <= MAX_TEXT_LENGTH
+                                && commitCurrentText(text);
+                        if (succeeded) {
                             code = Activity.RESULT_OK;
                             result = "ok";
                         }
                     } catch (Throwable failure) {
-                        android.util.Log.e("QuickTextSystemBridge", "System paste failed", failure);
+                        android.util.Log.e("QuickTextSystemBridge", "System input action failed", failure);
                     } finally {
                         pending.setResultCode(code);
                         pending.setResultData(result);
@@ -370,6 +373,24 @@ public final class SystemBridgeModule extends XposedModule {
         } catch (Throwable ignored) {
             // System server may already be shutting down.
         }
+    }
+
+    // Called only by the signature-protected bridge after the panel window is removed.
+    private static boolean sendBack() throws ReflectiveOperationException {
+        Context context = systemContext;
+        if (context == null) return false;
+        Object manager = context.getSystemService(Context.INPUT_SERVICE);
+        if (manager == null) return false;
+        Method inject = manager.getClass().getMethod("injectInputEvent", android.view.InputEvent.class, int.class);
+        long now = SystemClock.uptimeMillis();
+        android.view.KeyEvent down = new android.view.KeyEvent(now, now,
+            android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_BACK, 0, 0,
+            android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0,
+            android.view.KeyEvent.FLAG_FROM_SYSTEM, android.view.InputDevice.SOURCE_KEYBOARD);
+        // WAIT_FOR_FINISH keeps down/up ordered; never retry a partially delivered Back.
+        if (!Boolean.TRUE.equals(inject.invoke(manager, down, 2))) return false;
+        android.view.KeyEvent up = android.view.KeyEvent.changeAction(down, android.view.KeyEvent.ACTION_UP);
+        return Boolean.TRUE.equals(inject.invoke(manager, up, 2));
     }
 
     private static boolean commitCurrentText(String text) {

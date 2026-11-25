@@ -13,21 +13,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Sends text to the system_server bridge, which commits it through the current focused input
- * connection. No clipboard contents or key events are used.
+ * connection without using the clipboard or key events for text insertion.
+ * Back navigation is forwarded separately after the overlay releases its window.
  */
 internal object SystemFillEngine {
     private const val ACTION = "com.quicktext.LSPOSED_SYSTEM_FILL"
     private const val SYSTEM_PACKAGE = "android"
-    private const val PREFS = "system_fill"
-    private const val SELECTED = "selected"
-    private const val MAX_TEXT_LENGTH = 32_768
-
-    fun selected(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, 0).getBoolean(SELECTED, false)
-
-    fun select(context: Context, selected: Boolean) {
-        context.getSharedPreferences(PREFS, 0).edit().putBoolean(SELECTED, selected).apply()
-    }
+    const val MAX_TEXT_LENGTH = 32_768
 
     suspend fun isModuleActive(context: Context): Boolean = exchange(context, null)
 
@@ -36,16 +28,19 @@ internal object SystemFillEngine {
         return exchange(context, text)
     }
 
-    private suspend fun exchange(context: Context, text: String?): Boolean {
+    suspend fun pressBack(context: Context): Boolean = exchange(context, null, back = true)
+
+    private suspend fun exchange(context: Context, text: String?, back: Boolean = false): Boolean {
         return withTimeoutOrNull(if (text == null) 1_500L else 6_000L) {
             suspendCancellableCoroutine { reply ->
                 val request = Intent(ACTION)
                     .setPackage(SYSTEM_PACKAGE)
                     .apply {
-                        if (text == null) putExtra("status_only", true)
+                        if (back) putExtra("back", true)
+                        else if (text == null) putExtra("status_only", true)
                         else putExtra("text", text)
                     }
-                    .putExtra("expires", SystemClock.elapsedRealtime() + 5_000)
+                    .putExtra("expires", SystemClock.elapsedRealtime() + if (back) 1_000 else 5_000)
                     .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
                 val result = object : BroadcastReceiver() {
                     override fun onReceive(context: Context, intent: Intent) {

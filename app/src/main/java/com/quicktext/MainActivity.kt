@@ -131,7 +131,7 @@ class MainActivity : ComponentActivity() {
         var testing by rememberSaveable { mutableStateOf(false) }
         var managingCategories by rememberSaveable { mutableStateOf(false) }
         val service by ServiceRuntime.state.collectAsStateWithLifecycle()
-        val modePrefs = remember { getSharedPreferences("fill_mode", MODE_PRIVATE) }
+        val listCategory by vm.category.collectAsStateWithLifecycle()
         var mode by remember { mutableStateOf(ServiceRuntime.selectedMode(this@MainActivity)) }
         val independent by com.quicktext.overlay.IndependentOverlayService.running.collectAsStateWithLifecycle()
         val overlayService = remember { Intent(this@MainActivity, com.quicktext.overlay.IndependentOverlayService::class.java) }
@@ -159,8 +159,7 @@ class MainActivity : ComponentActivity() {
             if (mode == next) return
             com.quicktext.overlay.IndependentOverlayService.clearPanel()
             stopService(overlayService)
-            com.quicktext.fill.SystemFillEngine.select(this@MainActivity, next == "LSPosed")
-            modePrefs.edit().putString("mode", next).apply()
+            ServiceRuntime.selectMode(this@MainActivity, next)
             QuickTextAccessibilityService.instance?.updatePanelMode()
             mode = next
         }
@@ -229,29 +228,39 @@ class MainActivity : ComponentActivity() {
         Scaffold(
             snackbarHost = { SnackbarHost(snackbar) },
             bottomBar = {
-                if (editing == null && !testing && !managingCategories) NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
-                    NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = { Icon(Icons.AutoMirrored.Filled.List, null) }, label = { Text("常用语") })
-                    NavigationBarItem(selected = tab == 1, onClick = { tab = 1 }, icon = { Icon(Icons.Default.Settings, null) }, label = { Text("设置") })
+                AnimatedVisibility(
+                    visible = editing == null && !testing && !managingCategories,
+                    enter = expandVertically(tween(180)) + fadeIn(tween(160)),
+                    exit = shrinkVertically(tween(150)) + fadeOut(tween(90))
+                ) {
+                    NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
+                        NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = { Icon(Icons.AutoMirrored.Filled.List, null) }, label = { Text("常用语") })
+                        NavigationBarItem(selected = tab == 1, onClick = { tab = 1 }, icon = { Icon(Icons.Default.Settings, null) }, label = { Text("设置") })
+                    }
                 }
             },
             floatingActionButton = {
-                if (tab == 0 && editing == null && !testing && !managingCategories) ExtendedFloatingActionButton(onClick = { editing = Phrase("", "", "全部", false) }, icon = { Icon(Icons.Default.Add, null) }, text = { Text("新增常用语") }, modifier = Modifier.zIndex(2f).clearAndSetSemantics {
+                if (tab == 0 && listCategory != PhraseDao.CLIPBOARD && editing == null && !testing && !managingCategories) ExtendedFloatingActionButton(onClick = { editing = Phrase("", "", "全部", false) }, icon = { Icon(Icons.Default.Add, null) }, text = { Text("新增常用语") }, modifier = Modifier.zIndex(2f).clearAndSetSemantics {
                     contentDescription = "新增常用语"; role = Role.Button
                     onClick { editing = Phrase("", "", "全部", false); true }
                 })
             }
         ) { padding ->
             val route = if (editing != null) 2 else if (testing) 3 else if (managingCategories) 4 else tab
-            AnimatedContent(targetState = route, transitionSpec = {
-                if (initialState == 4 || targetState == 4) {
+            AnimatedContent(targetState = route to editing, contentKey = { it.first }, transitionSpec = {
+                if (initialState.first == 2 || targetState.first == 2) {
+                    // Let the outgoing text disappear before the next page becomes readable.
+                    (fadeIn(tween(155, delayMillis = 75)) togetherWith fadeOut(tween(75))).using(null)
+                } else if (initialState.first == 4 || targetState.first == 4) {
                     (fadeIn(tween(150)) togetherWith ExitTransition.None).using(null)
                 } else {
                     (fadeIn(tween(160)) + slideInHorizontally(tween(160)) { it / 24 }) togetherWith fadeOut(tween(120))
                 }
-            }, label = "页面切换", modifier = Modifier.padding(padding).fillMaxSize()) { page ->
+            }, label = "页面切换", modifier = Modifier.padding(padding).fillMaxSize()) { (page, pagePhrase) ->
                 when (page) {
-                    2 -> editing?.let { p -> Editor(p, editorCategories, onBack = { editing = null }, onDelete = { vm.delete(p) { editing = null } }, onSave = { title, content, category ->
-                        vm.save(p.id, title, content, category, p.favorite) { editing = null }
+                    2 -> pagePhrase?.let { p -> Editor(p, editorCategories, onBack = { editing = null }, onDelete = { vm.delete(p) { editing = null } }, onSave = { title, content, category ->
+                        val saveId = if (p.category == PhraseDao.CLIPBOARD) 0L else p.id
+                        vm.save(saveId, title, content, category, p.favorite) { editing = null }
                     }) }
                     3 -> TestPage(onBack = { testing = false })
                     1 -> SettingsPage(status, modeState, service, vm, mode, ::selectMode,
@@ -273,7 +282,8 @@ class MainActivity : ComponentActivity() {
         onSetup: () -> Unit,
         onEdit: (Phrase) -> Unit
     ) {
-        val phrases by vm.phrases.collectAsStateWithLifecycle()
+        val phraseList by vm.phraseList.collectAsStateWithLifecycle()
+        val phrases = phraseList.items
         val query by vm.query.collectAsStateWithLifecycle()
         val category by vm.category.collectAsStateWithLifecycle()
         val categories by vm.categories.collectAsStateWithLifecycle()
@@ -290,6 +300,7 @@ class MainActivity : ComponentActivity() {
         var renaming by rememberSaveable { mutableStateOf<String?>(null) }
         var removingCategory by rememberSaveable { mutableStateOf<String?>(null) }
         var newCategoryName by rememberSaveable { mutableStateOf("") }
+        val history = category == PhraseDao.CLIPBOARD
         val selectionMode = selectedIds.isNotEmpty()
         val canReorder = category == "全部" && query.isEmpty() && !selectionMode
         val haptics = LocalHapticFeedback.current
@@ -318,7 +329,7 @@ class MainActivity : ComponentActivity() {
             AlertDialog(
                 onDismissRequest = { removingCategory = null },
                 title = { Text("删除分类？") },
-                text = { Text("「$name」下的常用语会移到未分类，内容仍会保留。") },
+                text = { Text("常用语将保留在「未分类」。") },
                 confirmButton = {
                     TextButton(
                         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
@@ -356,7 +367,7 @@ class MainActivity : ComponentActivity() {
         if (managingCategories) return
         if (confirming) AlertDialog(
             onDismissRequest = { confirming = false },
-            title = { Text("删除 ${selectedIds.size} 条常用语？") },
+            title = { Text(if (history) "删除 ${selectedIds.size} 条剪贴板记录？" else "删除 ${selectedIds.size} 条常用语？") },
             text = { Text("删除后无法恢复。") },
             confirmButton = { TextButton(onClick = {
                 confirming = false
@@ -369,7 +380,6 @@ class MainActivity : ComponentActivity() {
         var settling by remember { mutableStateOf<Long?>(null) }
         var awaitingOrder by remember(category, query) { mutableStateOf<List<Long>?>(null) }
         var dragDistance by remember { mutableFloatStateOf(0f) }
-        val listState = rememberLazyListState()
         LaunchedEffect(phrases, awaitingOrder) {
             val pending = awaitingOrder ?: return@LaunchedEffect
             val actual = phrases.map { it.id }
@@ -380,7 +390,6 @@ class MainActivity : ComponentActivity() {
         Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
             Spacer(Modifier.height(20.dp))
             Text("QuickText", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
-            Text("常用表达，随手填入", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(20.dp))
             StatusCard(status, modeState, onSetup)
             Spacer(Modifier.height(20.dp))
@@ -400,103 +409,117 @@ class MainActivity : ComponentActivity() {
                 IconButton(onClick = { selectedIds = emptySet() }) { Icon(Icons.Default.Close, "退出多选") }
                 Text("已选 ${selectedIds.size} 条", Modifier.weight(1f))
                 TextButton(onClick = { selectedIds = phrases.map { it.id }.toSet() }) { Text("全选") }
-                TextButton(onClick = { moving = true }) { Text("移动分类") }
+                if (!history) TextButton(onClick = { moving = true }) { Text("移动分类") }
                 IconButton(onClick = { confirming = true }) { Icon(Icons.Default.Delete, "删除所选", tint = MaterialTheme.colorScheme.error) }
-            } else if (canReorder && phrases.size > 1) Text("拖动右侧手柄排序", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (phrases.isEmpty()) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.AutoMirrored.Filled.List, null, Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.height(12.dp))
-                    Text(if (category == PhraseDao.CLIPBOARD && query.isBlank()) "暂无剪贴板记录" else if (query.isBlank()) "从第一条常用语开始" else "没有找到匹配的常用语", style = MaterialTheme.typography.titleMedium)
-                    Text(if (category == PhraseDao.CLIPBOARD && query.isBlank()) "复制文字后打开 QuickText，即可记录" else if (query.isBlank()) "点击下方按钮，保存经常使用的文字" else "试试其他关键词", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            } else LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 100.dp)) {
-                items(if (dragging != null || awaitingOrder != null) ordered else phrases, key = { it.id }) { phrase ->
-                    val lifted = dragging == phrase.id
-                    val moving = lifted || settling == phrase.id
-                    val translation by animateFloatAsState(
-                        if (lifted) dragDistance else 0f,
-                        if (lifted) snap() else tween(160),
-                        label = "拖动归位",
-                        finishedListener = { if (!lifted && settling == phrase.id) settling = null }
-                    )
-                    val scale by animateFloatAsState(if (lifted) 1.045f else 1f, tween(150), label = "抬起缩放")
-                    val shadow by animateDpAsState(if (lifted) 16.dp else 0.dp, tween(150), label = "抬起阴影")
-                    val checked = phrase.id in selectedIds
-                    val press = remember { MutableInteractionSource() }
-                    val pressed by press.collectIsPressedAsState()
-                    val color by animateColorAsState(when {
-                        checked -> MaterialTheme.colorScheme.primaryContainer
-                        pressed -> MaterialTheme.colorScheme.surfaceContainerHighest
-                        else -> MaterialTheme.colorScheme.surfaceContainerLow
-                    }, tween(100), label = "词条按压")
-                    val shape = MaterialTheme.shapes.medium
-                    Card(shape = shape, colors = CardDefaults.cardColors(containerColor = color),
-                        modifier = Modifier.fillMaxWidth().zIndex(if (moving) 1f else 0f)
-                            .animateItem(placementSpec = if (moving) null else androidx.compose.animation.core.spring())
-                            .graphicsLayer {
-                                scaleX = scale
-                                scaleY = scale
-                                shadowElevation = shadow.toPx()
-                                this.shape = shape
-                                translationY = if (lifted) dragDistance else translation
-                            }) {
-                        Row(Modifier.padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)
-                                .semantics { if (selectionMode) selected = checked }
-                                .combinedClickable(
-                                    interactionSource = press,
-                                    indication = null,
-                                    onClick = { if (selectionMode) toggleSelection(phrase.id) else onEdit(phrase) },
-                                    onLongClickLabel = "多选常用语",
-                                    onLongClick = { toggleSelection(phrase.id) }
-                                )) {
-                                Text(phrase.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Spacer(Modifier.height(4.dp))
-                                Text(phrase.content, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            }
-                            if (selectionMode) Checkbox(checked, { toggleSelection(phrase.id) })
-                            else if (phrase.category != PhraseDao.CLIPBOARD) IconButton(onClick = { movingPhraseId = phrase.id }) {
-                                Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_phrase_category),
-                                    "调整分类", tint = MaterialTheme.colorScheme.primary)
-                            }
-                            if (canReorder) Icon(Icons.AutoMirrored.Filled.List, "拖动词条排序", modifier = Modifier.size(44.dp).pointerInput(phrase.id, canReorder, phrases, awaitingOrder) {
-                                detectDragGestures(onDragStart = {
-                                    if (awaitingOrder != null) return@detectDragGestures
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    ordered = phrases
-                                    dragging = phrase.id
-                                    dragDistance = 0f
-                                }, onDragCancel = { dragging = null; dragDistance = 0f }, onDragEnd = {
-                                    if (dragging != phrase.id) return@detectDragGestures
-                                    val ids = ordered.map { it.id }
-                                    settling = phrase.id.takeIf { dragDistance != 0f }
-                                    if (ids != phrases.map { it.id }) {
-                                        awaitingOrder = ids
-                                        vm.reorder(ids) { awaitingOrder = null }
-                                    }
-                                    dragging = null
-                                    dragDistance = 0f
-                                }, onDrag = { change, amount ->
-                                    if (dragging != phrase.id) return@detectDragGestures
-                                    change.consume(); dragDistance += amount.y
-                                    val from = ordered.indexOfFirst { it.id == phrase.id }
-                                    val info = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == phrase.id }
-                                    if (from >= 0 && info != null && info.index == from) {
-                                        val center = info.offset + info.size / 2f + dragDistance
-                                        val target = listState.layoutInfo.visibleItemsInfo.firstOrNull {
-                                            it.key != phrase.id && center in it.offset.toFloat()..(it.offset + it.size).toFloat() &&
-                                                if (it.index > from) center >= it.offset + it.size / 2f else center <= it.offset + it.size / 2f
+            } else if (history && phrases.isNotEmpty()) Text("点按加入常用语，长按多选", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            else if (canReorder && phrases.size > 1) Text("拖动右侧手柄排序", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            AnimatedContent(
+                targetState = phraseList,
+                contentKey = { it.category },
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                transitionSpec = {
+                    (fadeIn(tween(200)) + slideInVertically(tween(200)) { height -> height / 32 })
+                        .togetherWith(fadeOut(tween(120))).using(null)
+                },
+                label = "分类列表切换"
+            ) { shown ->
+                val phrases = shown.items
+                val listState = rememberLazyListState()
+                if (phrases.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(Icons.AutoMirrored.Filled.List, null, Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.height(12.dp))
+                        Text(if (shown.category == PhraseDao.CLIPBOARD && query.isBlank()) "暂无剪贴板记录" else if (query.isBlank()) "暂无常用语" else "没有找到匹配的常用语", style = MaterialTheme.typography.titleMedium)
+                        Text(if (shown.category == PhraseDao.CLIPBOARD && query.isBlank()) "复制文字后打开 QuickText 查看" else if (query.isBlank()) "点「新增常用语」添加" else "试试其他关键词", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                } else LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 100.dp)) {
+                    items(if (dragging != null || awaitingOrder != null) ordered else phrases, key = { it.id }) { phrase ->
+                        val lifted = dragging == phrase.id
+                        val moving = lifted || settling == phrase.id
+                        val translation by animateFloatAsState(
+                            if (lifted) dragDistance else 0f,
+                            if (lifted) snap() else tween(160),
+                            label = "拖动归位",
+                            finishedListener = { if (!lifted && settling == phrase.id) settling = null }
+                        )
+                        val scale by animateFloatAsState(if (lifted) 1.045f else 1f, tween(150), label = "抬起缩放")
+                        val shadow by animateDpAsState(if (lifted) 16.dp else 0.dp, tween(150), label = "抬起阴影")
+                        val checked = phrase.id in selectedIds
+                        val press = remember { MutableInteractionSource() }
+                        val pressed by press.collectIsPressedAsState()
+                        val color by animateColorAsState(when {
+                            checked -> MaterialTheme.colorScheme.primaryContainer
+                            pressed -> MaterialTheme.colorScheme.surfaceContainerHighest
+                            else -> MaterialTheme.colorScheme.surfaceContainerLow
+                        }, tween(100), label = "词条按压")
+                        val shape = MaterialTheme.shapes.medium
+                        Card(shape = shape, colors = CardDefaults.cardColors(containerColor = color),
+                            modifier = Modifier.fillMaxWidth().zIndex(if (moving) 1f else 0f)
+                                .animateItem(placementSpec = if (moving) null else androidx.compose.animation.core.spring())
+                                .graphicsLayer {
+                                    scaleX = scale
+                                    scaleY = scale
+                                    shadowElevation = shadow.toPx()
+                                    this.shape = shape
+                                    translationY = if (lifted) dragDistance else translation
+                                }) {
+                            Row(Modifier.padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)
+                                    .semantics { if (selectionMode) selected = checked }
+                                    .combinedClickable(
+                                        interactionSource = press,
+                                        indication = null,
+                                        onClick = { if (selectionMode) toggleSelection(phrase.id) else onEdit(phrase) },
+                                        onLongClickLabel = if (history) "选择剪贴板记录" else "多选常用语",
+                                        onLongClick = { toggleSelection(phrase.id) }
+                                    )) {
+                                    Text(phrase.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(phrase.content, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                                if (selectionMode) Checkbox(checked, { toggleSelection(phrase.id) })
+                                else if (phrase.category != PhraseDao.CLIPBOARD) IconButton(onClick = { movingPhraseId = phrase.id }) {
+                                    Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_phrase_category),
+                                        "调整分类", tint = MaterialTheme.colorScheme.primary)
+                                }
+                                if (canReorder) Icon(Icons.AutoMirrored.Filled.List, "拖动词条排序", modifier = Modifier.size(44.dp).pointerInput(phrase.id, canReorder, phrases, awaitingOrder) {
+                                    detectDragGestures(onDragStart = {
+                                        if (awaitingOrder != null) return@detectDragGestures
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        ordered = phrases
+                                        dragging = phrase.id
+                                        dragDistance = 0f
+                                    }, onDragCancel = { dragging = null; dragDistance = 0f }, onDragEnd = {
+                                        if (dragging != phrase.id) return@detectDragGestures
+                                        val ids = ordered.map { it.id }
+                                        settling = phrase.id.takeIf { dragDistance != 0f }
+                                        if (ids != phrases.map { it.id }) {
+                                            awaitingOrder = ids
+                                            vm.reorder(ids) { awaitingOrder = null }
                                         }
-                                        val to = target?.index ?: -1
-                                        if (target != null && to in ordered.indices && to != from) {
-                                            val newOffset = if (to > from) target.offset + target.size - info.size else target.offset
-                                            ordered = ordered.toMutableList().apply { add(to, removeAt(from)) }
-                                            dragDistance -= newOffset - info.offset
+                                        dragging = null
+                                        dragDistance = 0f
+                                    }, onDrag = { change, amount ->
+                                        if (dragging != phrase.id) return@detectDragGestures
+                                        change.consume(); dragDistance += amount.y
+                                        val from = ordered.indexOfFirst { it.id == phrase.id }
+                                        val info = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == phrase.id }
+                                        if (from >= 0 && info != null && info.index == from) {
+                                            val center = info.offset + info.size / 2f + dragDistance
+                                            val target = listState.layoutInfo.visibleItemsInfo.firstOrNull {
+                                                it.key != phrase.id && center in it.offset.toFloat()..(it.offset + it.size).toFloat() &&
+                                                    if (it.index > from) center >= it.offset + it.size / 2f else center <= it.offset + it.size / 2f
+                                            }
+                                            val to = target?.index ?: -1
+                                            if (target != null && to in ordered.indices && to != from) {
+                                                val newOffset = if (to > from) target.offset + target.size - info.size else target.offset
+                                                ordered = ordered.toMutableList().apply { add(to, removeAt(from)) }
+                                                dragDistance -= newOffset - info.offset
+                                            }
                                         }
-                                    }
-                                })
-                            }.padding(10.dp), tint = MaterialTheme.colorScheme.outline)
+                                    })
+                                }.padding(10.dp), tint = MaterialTheme.colorScheme.outline)
+                            }
                         }
                     }
                 }
@@ -743,7 +766,7 @@ class MainActivity : ComponentActivity() {
                     if ("全部" in options) {
                         if (categories.isNotEmpty()) HorizontalDivider()
                         OutlinedButton(onClick = { onSelect("全部") }, modifier = Modifier.fillMaxWidth()) {
-                            Text("移出分类（设为未分类）")
+                            Text("移出分类")
                         }
                     }
                 }
@@ -794,7 +817,7 @@ class MainActivity : ComponentActivity() {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     ModeTitle(status, modeState)
                     Text(when (modeState) {
-                        ModeState.Ready -> "点此查看面板与唤出设置"
+                        ModeState.Ready -> "面板与唤出设置"
                         ModeState.Active -> "在目标输入框中点白条选词"
                         else -> "前往设置查看启用步骤"
                     },
@@ -821,6 +844,13 @@ class MainActivity : ComponentActivity() {
         }
         var keyboardOnly by remember {
             mutableStateOf(com.quicktext.overlay.IndependentOverlayService.keyboardOnly(this@MainActivity))
+        }
+        val command = "am broadcast -n com.quicktext/.receiver.CommandReceiver -a com.quicktext.COMMAND --es action show"
+        fun copyShellCommand() {
+            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("QuickText Shell", command))
+            if (Build.VERSION.SDK_INT < 33) {
+                android.widget.Toast.makeText(this@MainActivity, "已复制命令", android.widget.Toast.LENGTH_SHORT).show()
+            }
         }
         val backgroundContext = this@MainActivity
         var hideRecents by remember { mutableStateOf(BackgroundSettings.enabled(backgroundContext, BackgroundSettings.Option.HideRecents)) }
@@ -931,8 +961,10 @@ class MainActivity : ComponentActivity() {
                                         startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                                             android.net.Uri.parse("package:$packageName")))
                                     }) { Text("授权悬浮窗") }
-                                    independent && moduleActive == true -> Text(if (edgeHandle)
-                                        "点边缘白条或用 Shell 命令唤出面板。" else "用下方 Shell 命令唤出面板。")
+                                    independent && moduleActive == true -> {
+                                        Text(if (edgeHandle) "点边缘白条或用 Shell 命令唤出面板。" else "用 Shell 命令唤出面板。")
+                                        TextButton(onClick = ::copyShellCommand) { Text("复制shell命令") }
+                                    }
                                     retryPanel -> TextButton(onClick = {
                                         retryAttempt++
                                         try {
@@ -942,7 +974,7 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }) { Text("重试启动") }
                                 }
-                                else -> Text("选择上方任一模式，按提示完成启用。")
+                                else -> Text("请选择填充模式。")
                             }
                         }
                     }
@@ -954,7 +986,7 @@ class MainActivity : ComponentActivity() {
                     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                         ListItem(
                             headlineContent = { Text("导出备份") },
-                            supportingContent = { Text("保存常用语、分类及顺序为 JSON 文件") },
+                            supportingContent = { Text("常用语、分类和顺序") },
                             modifier = Modifier.clickable(enabled = !backupBusy) {
                                 exportBackup.launch("QuickText-${java.time.LocalDate.now()}.json")
                             }
@@ -962,7 +994,7 @@ class MainActivity : ComponentActivity() {
                         HorizontalDivider()
                         ListItem(
                             headlineContent = { Text("导入备份") },
-                            supportingContent = { Text("合并 JSON 备份，跳过重复词条") },
+                            supportingContent = { Text("合并导入，跳过重复项") },
                             modifier = Modifier.clickable(enabled = !backupBusy) {
                                 importBackup.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
                             }
@@ -974,14 +1006,13 @@ class MainActivity : ComponentActivity() {
             item {
                 Card(onClick = { limitEditor = clipLimit.toString() }, modifier = Modifier.fillMaxWidth()) {
                     ListItem(headlineContent = { Text("剪贴板记录上限") },
-                        supportingContent = { Text("通过 LSPosed 系统框架记录复制过的文字") },
                         trailingContent = { Text("$clipLimit 条") })
                 }
             }
             item { Text("运行与唤出", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary) }
             item {
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
-                    ListItem(headlineContent = { Text("边缘白条") }, supportingContent = { Text("长按后拖动，松开吸附最近的左右边缘") }, trailingContent = {
+                    ListItem(headlineContent = { Text("边缘白条") }, supportingContent = { Text("轻点开合面板，横滑唤出，长按拖动") }, trailingContent = {
                         Switch(edgeHandle, onCheckedChange = { enabled ->
                             edgeHandle = enabled
                             com.quicktext.overlay.IndependentOverlayService.setEdgeHandleEnabled(this@MainActivity, enabled)
@@ -991,7 +1022,7 @@ class MainActivity : ComponentActivity() {
                     HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                     ListItem(
                         headlineContent = { Text("仅在键盘弹出时显示白条") },
-                        supportingContent = { Text("键盘收起后隐藏，Shell 仍可唤出面板") },
+                        supportingContent = { Text("白条隐藏时仍可用 Shell 唤出") },
                         trailingContent = {
                             Switch(keyboardOnly, enabled = edgeHandle, onCheckedChange = { enabled ->
                                 keyboardOnly = enabled
@@ -1007,7 +1038,6 @@ class MainActivity : ComponentActivity() {
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                     ListItem(
                         headlineContent = { Text("不在最近任务中显示") },
-                        supportingContent = { Text("仍可从桌面打开 QuickText") },
                         trailingContent = {
                             Switch(hideRecents, onCheckedChange = {
                                 hideRecents = it
@@ -1019,10 +1049,7 @@ class MainActivity : ComponentActivity() {
                     HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                     ListItem(
                         headlineContent = { Text("常驻通知") },
-                        supportingContent = {
-                            Text(if (mode == "LSPosed") "允许系统回收后尝试恢复服务。独立面板运行时自带通知。"
-                                else "用前台服务维持后台运行，点通知返回应用")
-                        },
+                        supportingContent = { Text("后台易被关闭时开启") },
                         trailingContent = {
                             Switch(keepAlive, onCheckedChange = { enabled ->
                                 if (enabled && Build.VERSION.SDK_INT >= 33 &&
@@ -1035,7 +1062,6 @@ class MainActivity : ComponentActivity() {
                     HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                     ListItem(
                         headlineContent = { Text("开机自启") },
-                        supportingContent = { Text("解锁后恢复 LSPosed 面板或已启用的常驻通知") },
                         trailingContent = {
                             Switch(startOnBoot, onCheckedChange = {
                                 startOnBoot = it
@@ -1045,39 +1071,29 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
-            item { Card(onClick = onTest, modifier = Modifier.fillMaxWidth()) { ListItem(headlineContent = { Text("测试文字填充") }, supportingContent = { Text("检查中文、Emoji、光标与选区") }, leadingContent = { Icon(Icons.Default.Edit, null) }) } }
-            item {
-                Text("白条操作", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.height(8.dp))
-                Text("单击：展开或收起面板\n横滑：向内或向外均可唤出\n长按约半秒：拖动位置，松开自动贴边\n位置自动记忆，关闭白条后仍可使用 Shell 唤出", style = MaterialTheme.typography.bodyMedium)
-            }
+            item { Card(onClick = onTest, modifier = Modifier.fillMaxWidth()) { ListItem(headlineContent = { Text("测试文字填充") }, leadingContent = { Icon(Icons.Default.Edit, null) }) } }
             item {
                 Text("Shell 唤出", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.height(8.dp))
-                val command = "am broadcast -n com.quicktext/.receiver.CommandReceiver -a com.quicktext.COMMAND --es action show"
                 Card(
-                    onClick = {
-                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("QuickText Shell", command))
-                        if (Build.VERSION.SDK_INT < 33) {
-                            android.widget.Toast.makeText(this@MainActivity, "已复制命令", android.widget.Toast.LENGTH_SHORT).show()
-                        }
-                    },
+                    onClick = ::copyShellCommand,
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
                 ) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(command, style = MaterialTheme.typography.bodySmall,
                             fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
-                        Text("点击复制命令", style = MaterialTheme.typography.labelMedium,
+                        Text("复制命令", style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary)
                     }
                 }
             }
-            item { Text("QuickText ${packageManager.getPackageInfo(packageName, 0).versionName} · 本地保存，无需联网", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            item { Text("QuickText ${packageManager.getPackageInfo(packageName, 0).versionName}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         }
     }
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable private fun Editor(phrase: Phrase, categories: List<String>, onBack: () -> Unit, onDelete: () -> Unit, onSave: (String, String, String) -> Unit) {
+        val fromClipboard = phrase.category == PhraseDao.CLIPBOARD
         var title by rememberSaveable(phrase.id) { mutableStateOf(phrase.title) }
         var content by rememberSaveable(phrase.id) { mutableStateOf(phrase.content) }
         var category by rememberSaveable(phrase.id) { mutableStateOf(if (phrase.category in listOf("全部", PhraseDao.CLIPBOARD)) "" else phrase.category) }
@@ -1086,9 +1102,9 @@ class MainActivity : ComponentActivity() {
         Column(Modifier.fillMaxSize().imePadding().padding(horizontal = 20.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
-                Text(if (phrase.id == 0L) "新增常用语" else "编辑常用语", style = MaterialTheme.typography.titleLarge)
+                Text(if (fromClipboard) "加入常用语" else if (phrase.id == 0L) "新增常用语" else "编辑常用语", style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.weight(1f))
-                if (phrase.id != 0L) IconButton(onClick = { confirmingDelete = true }) { Icon(Icons.Default.Delete, "删除常用语") }
+                if (!fromClipboard && phrase.id != 0L) IconButton(onClick = { confirmingDelete = true }) { Icon(Icons.Default.Delete, "删除常用语") }
             }
             Spacer(Modifier.height(16.dp))
             OutlinedTextField(title, { title = it }, label = { Text("标题（可选）") }, singleLine = true,
@@ -1120,10 +1136,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
             Spacer(Modifier.height(16.dp))
-            OutlinedTextField(content, { content = it }, label = { Text("填充内容") }, placeholder = { Text("输入要快速填入的文字…") }, modifier = Modifier.fillMaxWidth().weight(1f), shape = RoundedCornerShape(16.dp))
+            OutlinedTextField(content, { content = it }, label = { Text("填充内容") }, modifier = Modifier.fillMaxWidth().weight(1f), shape = RoundedCornerShape(16.dp))
             Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Spacer(Modifier.weight(1f))
-                Button(enabled = content.isNotBlank() && category.trim() !in setOf("收藏", "剪贴板", PhraseDao.CLIPBOARD), onClick = { onSave(title, content, category.trim().ifEmpty { "全部" }) }) { Text("保存") }
+                Button(enabled = content.isNotBlank() && category.trim() !in setOf("收藏", "剪贴板", PhraseDao.CLIPBOARD), onClick = { onSave(title, content, category.trim().ifEmpty { "全部" }) }) { Text(if (fromClipboard) "加入常用语" else "保存") }
             }
         }
     }
@@ -1131,7 +1147,7 @@ class MainActivity : ComponentActivity() {
         var text by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("甲乙丙")) }
         Column(Modifier.fillMaxSize().imePadding().padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }; Text("测试文字填充", style = MaterialTheme.typography.titleLarge) }
-            Text("点击下方输入框定位光标，再点击或横滑白条，选择常用语。也可以先选中一段文字测试替换。", style = MaterialTheme.typography.bodyMedium)
+            Text("在输入框中放置光标或选中文字，再从面板选词。", style = MaterialTheme.typography.bodyMedium)
             OutlinedTextField(text, { text = it }, label = { Text("测试输入框") },
                 modifier = Modifier.fillMaxWidth(),
                 minLines = 3, shape = RoundedCornerShape(16.dp))

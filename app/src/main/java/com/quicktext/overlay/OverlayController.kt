@@ -175,7 +175,15 @@ class OverlayController(private val context: Context, private val independent: B
         if (independent) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
         PixelFormat.TRANSLUCENT)
+    private var normalHandleVisible = false
+    private var shellHandleVisible = false
+
     fun showHandle() {
+        normalHandleVisible = true
+        attachHandle()
+    }
+
+    private fun attachHandle() {
         if (handle != null) return
         val view = FrameLayout(context).apply {
             contentDescription = "QuickText 入口"
@@ -206,8 +214,8 @@ class OverlayController(private val context: Context, private val independent: B
                     downX = event.rawX; downY = event.rawY; originX = p.x; originY = p.y
                     dragging = false; moved = false; swiped = false; reveal = null
                     longPress = Runnable {
-                        hidePanel(true)
                         dragging = true
+                        closePanel(true, keepShellHandle = true)
                         view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                         view.animate().scaleX(1.2f).scaleY(1.08f).setDuration(120).start()
                     }.also { handler.postDelayed(it, ViewConfiguration.getLongPressTimeout().toLong()) }
@@ -265,6 +273,7 @@ class OverlayController(private val context: Context, private val independent: B
                         if (isSwipe(dx, dy)) showPanel()
                         else if (!moved) view.performClick()
                     }
+                    if (dragging) releaseShellHandle()
                     dragging = false
                     true
                 }
@@ -279,30 +288,46 @@ class OverlayController(private val context: Context, private val independent: B
         ServiceRuntime.handle(true)
     }
     private fun remove(view: View?) { if (view?.isAttachedToWindow == true) wm.removeView(view) }
-    fun hideHandle() { longPress?.let { handler.removeCallbacks(it) }; longPress = null; remove(handle); handle = null; handleParams = null; ServiceRuntime.handle(false) }
+    private fun releaseShellHandle() {
+        if (!shellHandleVisible) return
+        shellHandleVisible = false
+        if (!normalHandleVisible) detachHandle()
+    }
+
+    fun hideHandle() {
+        normalHandleVisible = false
+        if (!shellHandleVisible) detachHandle()
+    }
+
+    private fun detachHandle() { longPress?.let { handler.removeCallbacks(it) }; longPress = null; remove(handle); handle = null; handleParams = null; ServiceRuntime.handle(false) }
     private fun revealProgress(distance: Float, outward: Boolean): Float =
         (abs(distance) / dp(if (outward) 14 else 120)).coerceIn(0f, 1f)
 
     fun recheckFocus() {
         val current = panel ?: return
-        if (searchActive || filling?.isActive == true) return
+        if (current.hasWindowFocus() || searchActive || filling?.isActive == true) return
         focusCheck?.cancel()
         focusCheck = scope.launch {
             delay(130)
             targetCapture?.join()
             val service = QuickTextAccessibilityService.instance ?: return@launch
-            if (panel === current && !searchActive && filling?.isActive != true && !service.panelTargetStillFocused() && panel === current && !searchActive) hidePanel()
+            if (panel === current && !current.hasWindowFocus() && !searchActive && filling?.isActive != true && !service.panelTargetStillFocused() && panel === current && !searchActive) hidePanel()
         }
     }
 
     fun showPanel(category: String? = null) = openPanel(category, null)
 
-    private fun openPanel(category: String?, reveal: Reveal?) {
+    private fun openPanel(category: String?, reveal: Reveal?, fromShell: Boolean = false) {
         hidePanel(true)
         opening = scope.launch {
             val service = if (independent) null else QuickTextAccessibilityService.instance ?: return@launch
+            if (fromShell) {
+                attachHandle()
+                shellHandleVisible = true
+            }
             val capture = scope.async { service?.captureTarget() }
             targetCapture = capture
+            capture.await()
             val color = palette()
             val edge = if (leftEdge) -1 else 1
             val frame = DismissiblePanel(context, edge).apply {
@@ -310,6 +335,29 @@ class OverlayController(private val context: Context, private val independent: B
                 clipChildren = false
                 clipToPadding = false
                 onDismiss = { hidePanel() }
+                onBack = {
+                    if (panel === this) {
+                        // 搜索键盘的返回由 endSearch 完成，不再让原应用多退一层。
+                        val wasSearching = searchActive
+                        hidePanel(true)
+                        if (!wasSearching) scope.launch {
+                            // 移除窗口后再发送，确保接收方是原应用/输入法而不是面板。
+                            val detached = withTimeoutOrNull(500) {
+                                while (isAttachedToWindow) delay(16)
+                                true
+                            } == true
+                            if (detached) {
+                                // 系统返回回调和窗口焦点恢复是异步的，避免转发仍命中旧窗口。
+                                delay(300)
+                                if (panel != null) return@launch
+                                if (independent) SystemFillEngine.pressBack(context)
+                                else QuickTextAccessibilityService.instance?.performGlobalAction(
+                                    android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK
+                                )
+                            }
+                        }
+                    }
+                }
             }
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL; setPadding(dp(12),dp(8),dp(12),dp(8))
@@ -371,13 +419,47 @@ class OverlayController(private val context: Context, private val independent: B
             val footer=LinearLayout(context).apply { gravity=Gravity.CENTER_VERTICAL; setPadding(dp(4),dp(10),dp(4),dp(2)) }
             val count=text("",11,color.muted)
             footer.addView(count,LinearLayout.LayoutParams(0,-2,1f))
-            footer.addView(text(if (independent) "系统框架注入" else "点选即填入", 11, color.muted))
             card.addView(footer)
             fun message(value:String,error:Boolean=false) {
                 status.text=value;status.setTextColor(if(error)color.error else color.muted);status.visibility=View.VISIBLE
             }
             var activeCategory = category
+            val clearHistory = ImageButton(context).apply {
+                setImageResource(android.R.drawable.ic_menu_delete)
+                imageTintList = android.content.res.ColorStateList.valueOf(color.muted)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(dp(13), dp(13), dp(13), dp(13))
+                background = ripple(Color.TRANSPARENT, 12, color.accent)
+                contentDescription = "清空剪贴板记录"
+            }
+            footer.addView(clearHistory, LinearLayout.LayoutParams(dp(44), dp(44)))
+            fun footerAction(label: String, tint: Int) = text(label, 13, tint, true).apply {
+                gravity = Gravity.CENTER
+                background = ripple(Color.TRANSPARENT, 12, tint)
+                footer.addView(this, LinearLayout.LayoutParams(dp(44), dp(44)))
+            }
+            val cancelClear = footerAction("取消", color.muted)
+            val confirmClear = footerAction("清空", color.error)
+            var confirmingClear = false
+            var clearing = false
             var renderedFilters: Pair<List<String>, String>? = null
+            suspend fun fillWithTargetFocus(fill: suspend () -> Boolean): Boolean {
+                val params = frame.layoutParams as WindowManager.LayoutParams
+                params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                wm.updateViewLayout(frame, params)
+                try {
+                    val released = withTimeoutOrNull(500) {
+                        while (frame.hasWindowFocus() && panel === frame) delay(16)
+                        panel === frame
+                    } == true
+                    return released && fill()
+                } finally {
+                    if (panel === frame && frame.isAttachedToWindow) {
+                        params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+                        wm.updateViewLayout(frame, params)
+                    }
+                }
+            }
             fun load(requested: String?) {
                         if (panel !== frame) return
                         val categories = cachedCategories
@@ -417,11 +499,21 @@ class OverlayController(private val context: Context, private val independent: B
                         }
                         }
                         rows.removeAllViews();status.visibility=View.GONE
-                        count.text="${phrases.size} 条常用语"
+                        val history = selected == PhraseDao.CLIPBOARD
+                        if (!history || cachedClips.isEmpty()) confirmingClear = false
+                        clearHistory.visibility = if (history && cachedClips.isNotEmpty() && !confirmingClear) View.VISIBLE else View.GONE
+                        clearHistory.isEnabled = !clearing
+                        confirmClear.visibility = if (confirmingClear) View.VISIBLE else View.GONE
+                        cancelClear.visibility = confirmClear.visibility
+                        count.text = when {
+                            confirmingClear -> "清空全部剪贴板记录？"
+                            history -> "${phrases.size} 条剪贴板记录"
+                            else -> "${phrases.size} 条常用语"
+                        }
                         scroll.layoutParams=scroll.layoutParams.apply { height=dp(if(phrases.isEmpty())96 else minOf(4,phrases.size)*56) }
                         if(phrases.isEmpty()) rows.addView(LinearLayout(context).apply {
                             orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER;setPadding(0,dp(16),0,dp(16))
-                            addView(text(if (query.isNotEmpty()) "未找到匹配常用语" else if (selected == PhraseDao.CLIPBOARD) "暂无剪贴板记录" else "还没有常用语",14,color.text,true))
+                            addView(text(if (query.isNotEmpty() && history) "未找到匹配记录" else if (query.isNotEmpty()) "未找到匹配常用语" else if (selected == PhraseDao.CLIPBOARD) "暂无剪贴板记录" else "还没有常用语",14,color.text,true))
                         },LinearLayout.LayoutParams(-1,dp(96)))
                         phrases.forEach { phrase ->
                             val titleLines = phrase.title.trim().lines()
@@ -450,9 +542,13 @@ class OverlayController(private val context: Context, private val independent: B
                                 if(panel!==frame || filling?.isActive==true)return@setOnClickListener
                                 endSearch?.invoke()
                                 if (independent) {
+                                    if (phrase.content.length > SystemFillEngine.MAX_TEXT_LENGTH) {
+                                        message("文本过长，超过 LSPosed 单次填充上限（${SystemFillEngine.MAX_TEXT_LENGTH} 个 UTF-16 单元）。请缩短内容后重试。", true)
+                                        return@setOnClickListener
+                                    }
                                     filling = scope.launch {
                                         val success = try {
-                                            SystemFillEngine.fill(context, phrase.content)
+                                            fillWithTargetFocus { SystemFillEngine.fill(context, phrase.content) }
                                         } catch (e: CancellationException) {
                                             throw e
                                         } catch (_: Exception) {
@@ -470,7 +566,7 @@ class OverlayController(private val context: Context, private val independent: B
                                     val success=try {
                                         capture.await()
                                         if (panel !== frame) return@launch
-                                        service.fill(phrase.content)
+                                        fillWithTargetFocus { service.fill(phrase.content) }
                                     }
                                         catch(e:CancellationException){throw e}
                                         catch(e:Exception){if(panel===frame)message("服务暂不可用，请重试",true);return@launch}
@@ -481,6 +577,32 @@ class OverlayController(private val context: Context, private val independent: B
                             rows.addView(row,LinearLayout.LayoutParams(-1,dp(50)).apply { bottomMargin=dp(6) })
                         }
             }
+            clearHistory.setOnClickListener {
+                confirmingClear = true
+                load(activeCategory)
+            }
+            cancelClear.setOnClickListener {
+                confirmingClear = false
+                load(activeCategory)
+            }
+            confirmClear.setOnClickListener {
+                if (!confirmingClear || clearing || panel !== frame) return@setOnClickListener
+                confirmingClear = false
+                clearing = true
+                load(activeCategory)
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) { dao.trimClips(0) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        if (panel === frame) message("清空失败，请重试", true)
+                    } finally {
+                        clearing = false
+                        clearHistory.isEnabled = true
+                    }
+                }
+            }
             panel = frame
             val (width, height) = screenSize()
             val anchor = handle?.takeIf { it.isAttachedToWindow }?.let { bar ->
@@ -490,7 +612,8 @@ class OverlayController(private val context: Context, private val independent: B
             } ?: (heightRatio * height).toInt()
             val layout = params(minOf(dp(280), width-dp(40)), -2).apply {
                 gravity = Gravity.TOP or Gravity.LEFT
-                flags = flags or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                flags = (flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()) or
+                    WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                 softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
                 if (android.os.Build.VERSION.SDK_INT >= 30) {
@@ -557,7 +680,7 @@ class OverlayController(private val context: Context, private val independent: B
                     keyboard.hideSoftInputFromWindow(search.windowToken, 0)
                     search.clearFocus()
                     search.isFocusable = false
-                    layout.flags = layout.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    layout.flags = layout.flags or WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
                     if (frame.isAttachedToWindow) wm.updateViewLayout(frame, layout)
                 }
             }
@@ -567,7 +690,7 @@ class OverlayController(private val context: Context, private val independent: B
                     if (panel !== frame || searchActive || search.visibility != View.VISIBLE) return@launch
                     focusCheck?.cancel()
                     searchActive = true
-                    layout.flags = layout.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+                    layout.flags = layout.flags and WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM.inv()
                     wm.updateViewLayout(frame, layout)
                     search.isFocusableInTouchMode = true
                     search.requestFocus()
@@ -645,6 +768,48 @@ class OverlayController(private val context: Context, private val independent: B
     }
 
     private class DismissiblePanel(context: Context, private val edge: Int) : FrameLayout(context) {
+        private var unregisterBack: (() -> Unit)? = null
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            registerBackCallback()
+        }
+
+        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+            super.onWindowFocusChanged(hasWindowFocus)
+            // 部分系统在 attach 后才准备好窗口的返回分发器。
+            if (hasWindowFocus) registerBackCallback()
+        }
+
+        private fun registerBackCallback() {
+            if (android.os.Build.VERSION.SDK_INT >= 33 && unregisterBack == null) {
+                findOnBackInvokedDispatcher()?.let { dispatcher ->
+                    val callback = android.window.OnBackInvokedCallback { onBack?.invoke() }
+                    dispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_OVERLAY, callback)
+                    unregisterBack = { dispatcher.unregisterOnBackInvokedCallback(callback) }
+                }
+            }
+        }
+
+        override fun onDetachedFromWindow() {
+            unregisterBack?.invoke()
+            unregisterBack = null
+            super.onDetachedFromWindow()
+        }
+
+        override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
+            if (event.keyCode != KeyEvent.KEYCODE_BACK) return super.dispatchKeyEventPreIme(event)
+            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) onBack?.invoke()
+            return true
+        }
+
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            if (event.keyCode != KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(event)
+            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) onBack?.invoke()
+            return true
+        }
+
+        var onBack: (() -> Unit)? = null
         var onDismiss: (() -> Unit)? = null
         var onOutside: ((MotionEvent) -> Unit)? = null
         var onSlide: ((Int) -> Unit)? = null
@@ -783,7 +948,10 @@ class OverlayController(private val context: Context, private val independent: B
         text=value;textSize=size.toFloat();setTextColor(color);includeFontPadding=false
         if(bold)typeface=android.graphics.Typeface.create("sans-serif-medium",android.graphics.Typeface.NORMAL)
     }
-    fun hidePanel(immediate:Boolean=false) {
+    fun hidePanel(immediate: Boolean = false) = closePanel(immediate, keepShellHandle = false)
+
+    private fun closePanel(immediate: Boolean, keepShellHandle: Boolean) {
+        if (!keepShellHandle) releaseShellHandle()
         focusCheck?.cancel(); focusCheck = null
         targetCapture?.cancel(); targetCapture = null
         if (!independent) QuickTextAccessibilityService.instance?.releasePanelNode()
@@ -799,7 +967,7 @@ class OverlayController(private val context: Context, private val independent: B
         if(immediate){remove(current);return}
         // 退场动画只负责显示，立即释放触摸给白条和底层应用。
         val layout = current.layoutParams as WindowManager.LayoutParams
-        layout.flags = layout.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        layout.flags = layout.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         wm.updateViewLayout(current, layout)
         closing=current
         sliding.animateWindow(wm, sliding.hiddenX, 160, 0f) {
@@ -807,7 +975,12 @@ class OverlayController(private val context: Context, private val independent: B
             if (closing === current) closing = null
         }
     }
-    fun toggle() { if (panel != null || opening?.isActive == true) hidePanel() else showPanel() }
+    fun showPanelFromShell(category: String? = null) = openPanel(category, null, fromShell = true)
+
+    fun toggle(fromShell: Boolean = false) {
+        if (panel != null || opening?.isActive == true) hidePanel()
+        else openPanel(null, null, fromShell)
+    }
     fun removeAll() { stopKeyboardProbe(); hidePanel(true); hideHandle(); scope.cancel() }
     private fun dp(v: Int) = (v * context.resources.displayMetrics.density).toInt()
 }
