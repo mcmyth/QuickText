@@ -1,5 +1,7 @@
 package com.quicktext
 
+import com.quicktext.fill.SystemFillEngine.ModuleStatus
+
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -135,7 +137,8 @@ class MainActivity : ComponentActivity() {
         var mode by remember { mutableStateOf(ServiceRuntime.selectedMode(this@MainActivity)) }
         val independent by com.quicktext.overlay.IndependentOverlayService.running.collectAsStateWithLifecycle()
         val overlayService = remember { Intent(this@MainActivity, com.quicktext.overlay.IndependentOverlayService::class.java) }
-        var moduleActive by remember { mutableStateOf<Boolean?>(null) }
+        var moduleStatus by remember { mutableStateOf<ModuleStatus?>(null) }
+        val moduleActive = moduleStatus?.let { it == ModuleStatus.READY || it == ModuleStatus.WAITING_INPUT }
         val lifecycle = LocalLifecycleOwner.current.lifecycle
         val monitorModule = mode == "LSPosed" || tab == 1
         LaunchedEffect(monitorModule, lifecycle) {
@@ -143,12 +146,13 @@ class MainActivity : ComponentActivity() {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                     var misses = 0
                     while (true) {
-                        if (com.quicktext.fill.SystemFillEngine.isModuleActive(this@MainActivity)) {
+                        val detected = com.quicktext.fill.SystemFillEngine.moduleStatus(this@MainActivity)
+                        if (detected != ModuleStatus.UNAVAILABLE) {
                             misses = 0
-                            moduleActive = true
+                            moduleStatus = detected
                         } else {
                             misses++
-                            if (misses >= 2) moduleActive = false
+                            if (misses >= 2) moduleStatus = detected
                         }
                         kotlinx.coroutines.delay(3_000)
                     }
@@ -201,10 +205,12 @@ class MainActivity : ComponentActivity() {
                 authorized -> "无障碍 · 等待连接"
                 else -> "无障碍 · 未启用"
             }
-            "LSPosed" -> when {
-                moduleActive == null -> "LSPosed · 正在检测模块"
-                moduleActive == false -> "LSPosed · 模块未响应"
-                else -> "LSPosed · 模块已激活"
+            "LSPosed" -> when (moduleStatus) {
+                null -> "LSPosed · 正在检测模块"
+                ModuleStatus.UNAVAILABLE -> "LSPosed · 模块未响应"
+                ModuleStatus.RESTART_REQUIRED -> "LSPosed · 需要重启设备"
+                ModuleStatus.WAITING_INPUT -> "LSPosed · 请点击目标输入框"
+                ModuleStatus.READY -> "LSPosed · 填充服务就绪"
             }
             else -> "尚未选择填充模式"
         }
@@ -264,7 +270,7 @@ class MainActivity : ComponentActivity() {
                     }) }
                     3 -> TestPage(onBack = { testing = false })
                     1 -> SettingsPage(status, modeState, service, vm, mode, ::selectMode,
-                        independent, moduleActive, overlayService, onTest = { testing = true })
+                        independent, moduleActive, moduleStatus, overlayService, onTest = { testing = true })
                     else -> Phrases(vm, status, modeState, managingCategories = page == 4,
                         onManageCategories = { managingCategories = it },
                         onSetup = { tab = 1 }, onEdit = { editing = it })
@@ -836,6 +842,7 @@ class MainActivity : ComponentActivity() {
         onModeChange: (String) -> Unit,
         independent: Boolean,
         moduleActive: Boolean?,
+        moduleStatus: ModuleStatus?,
         overlayService: Intent,
         onTest: () -> Unit
     ) {
@@ -918,8 +925,11 @@ class MainActivity : ComponentActivity() {
                         modeState == ModeState.Active || modeState == ModeState.Ready -> mode
                         else -> null
                     }
-                    val modeHeading = if (activeMode == null) "当前状态：未激活"
-                        else "当前状态：$activeMode 已激活"
+                    val modeHeading = when {
+                        mode == "LSPosed" -> "当前状态：${status.substringAfter(" · ")}"
+                        activeMode == null -> "当前状态：未激活"
+                        else -> "当前状态：$activeMode 已激活"
+                    }
                     Text(modeHeading,
                         style = MaterialTheme.typography.titleMedium)
                     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -955,6 +965,8 @@ class MainActivity : ComponentActivity() {
                                     TextButton(onClick = { accessibilitySettings() }) { Text("打开无障碍设置") }
                                 }
                                 "LSPosed" -> when {
+                                    moduleStatus == ModuleStatus.RESTART_REQUIRED ->
+                                        Text("模块已加载，但填充服务未就绪。请重启设备后再试。")
                                     moduleActive == false ->
                                         Text("在 LSPosed 中启用 QuickText，作用域选择「系统框架」。")
                                     moduleActive == true && !canOverlay -> TextButton(onClick = {

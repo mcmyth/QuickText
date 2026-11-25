@@ -28,7 +28,7 @@ public final class SystemBridgeModule extends XposedModule {
     private static final int IME_VISIBLE = 1 << 1;
     private static final int MAX_TEXT_LENGTH = 32_768;
     private static final int MAX_CLIPBOARD_TEXT_LENGTH = 100_000;
-    private static Context systemContext;
+    private static volatile Context systemContext;
     private static BroadcastReceiver systemReceiver;
     private static volatile ClassLoader systemServerLoader;
     private static volatile Object inputMethodManagerService;
@@ -36,6 +36,16 @@ public final class SystemBridgeModule extends XposedModule {
     private static volatile boolean inputHookInstalled;
     private static volatile boolean clipboardHookInstalled;
     private static boolean imeVisibilityHookInstalled;
+    private static volatile boolean retiring;
+    private static volatile Thread initializer;
+    private static java.util.concurrent.ExecutorService inputWorker = newInputWorker();
+    private static java.util.concurrent.ExecutorService newInputWorker() {
+        return java.util.concurrent.Executors.newSingleThreadExecutor(task -> {
+            Thread thread = new Thread(task, "QuickTextSystemInput");
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
     private static String lastClipboardText;
     private static long lastClipboardAt;
 
@@ -45,32 +55,112 @@ public final class SystemBridgeModule extends XposedModule {
         installInputServiceHook(systemServerLoader);
         installClipboardHook(systemServerLoader);
         installImeVisibilityHook(systemServerLoader);
-        startBridge(param.getClassLoader());
+        startBridge();
     }
 
     @Override
     public boolean onHotReloading(HotReloadingParam param) {
+        retiring = true;
+        Thread thread = initializer;
+        if (thread != null) thread.interrupt();
+        inputWorker.shutdown();
+        try {
+            if (thread != null) thread.join(1_000);
+            if ((thread != null && thread.isAlive())
+                || !inputWorker.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS)) {
+                // Keep this generation usable if an in-flight input operation cannot retire yet.
+                inputWorker = newInputWorker();
+                retiring = false;
+                return false;
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            inputWorker = newInputWorker();
+            retiring = false;
+            return false;
+        }
+        // Only framework/system objects: never retain a module callback or its classloader.
+        param.setSavedInstanceState(new Object[] { systemServerLoader, inputMethodManagerService });
         unregisterBridge();
         return true;
     }
 
     @Override
     public void onHotReloaded(HotReloadedParam param) {
-        if (param.isSystemServer()) {
-            android.os.Looper mainLooper = android.os.Looper.getMainLooper();
-            if (mainLooper != null) {
-                installImeVisibilityHook(mainLooper.getThread().getContextClassLoader());
+        if (!param.isSystemServer()) return;
+        Object saved = param.getSavedInstanceState();
+        if (saved instanceof Object[]) {
+            Object[] state = (Object[]) saved;
+            if (state.length == 2 && state[0] instanceof ClassLoader) {
+                systemServerLoader = (ClassLoader) state[0];
+                inputMethodManagerService = state[1];
             }
-            ClassLoader loader = SystemBridgeModule.class.getClassLoader();
-            startBridge(loader);
+        }
+        // Also supports an upgrade from versions which did not save reload state.
+        for (io.github.libxposed.api.XposedInterface.HookHandle handle : param.getOldHookHandles()) {
+            ClassLoader candidate = handle.getExecutable().getDeclaringClass().getClassLoader();
+            if (isSystemServerLoader(candidate)) systemServerLoader = candidate;
+            handle.unhook();
+        }
+        startBridge();
+    }
+
+    private static boolean isSystemServerLoader(ClassLoader loader) {
+        if (loader == null) return false;
+        try {
+            Class.forName(inputServiceClassName(), false, loader);
+            return true;
+        } catch (ClassNotFoundException ignored) {
+            return false;
+        }
+    }
+
+    private static String inputServiceClassName() {
+        return Build.VERSION.SDK_INT >= 29
+            ? "com.android.server.inputmethod.InputMethodManagerService"
+            : "com.android.server.InputMethodManagerService";
+    }
+
+    private static Object findInputService(Object value, int depth,
+            java.util.Set<Object> visited) throws IllegalAccessException {
+        if (value == null || !visited.add(value)) return null;
+        if (value.getClass().getName().equals(inputServiceClassName())) return value;
+        if (depth == 0 || !value.getClass().getName().startsWith("com.android.server.")) return null;
+        for (Class<?> type = value.getClass(); type != null && type.getName().startsWith("com.android.server.");
+                type = type.getSuperclass()) {
+            for (Field field : type.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers()) || field.getType().isPrimitive()) continue;
+                field.setAccessible(true);
+                Object found = findInputService(field.get(value), depth - 1, visited);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static void recoverSystemServices() {
+        try {
+            // These are existing in-process system binders, not a new services.jar classloader.
+            Method getService = Class.forName("android.os.ServiceManager")
+                .getMethod("getService", String.class);
+            for (String name : new String[] { Context.INPUT_METHOD_SERVICE, "clipboard", "statusbar" }) {
+                Object binder = getService.invoke(null, name);
+                if (binder == null) continue;
+                ClassLoader candidate = binder.getClass().getClassLoader();
+                if (isSystemServerLoader(candidate)) systemServerLoader = candidate;
+                if (Context.INPUT_METHOD_SERVICE.equals(name) && inputMethodManagerService == null) {
+                    inputMethodManagerService = findInputService(binder, 4,
+                        java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
+                }
+            }
+        } catch (ReflectiveOperationException failure) {
+            android.util.Log.w("QuickTextSystemBridge", "Unable to recover existing input service", failure);
         }
     }
 
     private void installInputServiceHook(ClassLoader loader) {
         if (loader == null || inputHookInstalled) return;
-        String className = Build.VERSION.SDK_INT >= 29
-            ? "com.android.server.inputmethod.InputMethodManagerService"
-            : "com.android.server.InputMethodManagerService";
+        String className = inputServiceClassName();
         try {
             Class<?> serviceClass = Class.forName(className, false, loader);
             int hooked = 0;
@@ -88,9 +178,12 @@ public final class SystemBridgeModule extends XposedModule {
                 if ("startInputUncheckedLocked".equals(method.getName()) && connectionArg >= 0) {
                     int argumentIndex = connectionArg;
                     hook(method).intercept(chain -> {
+                        inputMethodManagerService = chain.getThisObject();
+                        Object result = chain.proceed();
                         currentInputConnection = chain.getArg(argumentIndex);
-                        return chain.proceed();
+                        return result;
                     });
+                    inputHookInstalled = true;
                     hooked++;
                 }
                 if (!"setImeWindowStatusLocked".equals(method.getName())) continue;
@@ -100,7 +193,6 @@ public final class SystemBridgeModule extends XposedModule {
                 });
                 hooked++;
             }
-            inputHookInstalled = hooked > 0;
             android.util.Log.i(
                 "QuickTextSystemBridge",
                 "InputMethodManagerService hooks=" + hooked
@@ -263,41 +355,46 @@ public final class SystemBridgeModule extends XposedModule {
         }
     }
 
-    private void startBridge(ClassLoader loader) {
-        if (loader == null) return;
+    private void startBridge() {
         Thread thread = new Thread(() -> {
-            for (int attempt = 0; attempt < 600; attempt++) {
-                Context context = systemContext(loader);
-                if (context != null) {
-                    ClassLoader serverLoader = systemServerLoader;
-                    if (serverLoader != null) {
-                        installInputServiceHook(serverLoader);
-                        installClipboardHook(serverLoader);
+            try {
+                for (int attempt = 0; attempt < 600 && !retiring; attempt++) {
+                    Context context = systemContext();
+                    if (context != null) {
+                        recoverSystemServices();
+                        ClassLoader loader = systemServerLoader;
+                        if (isSystemServerLoader(loader)) {
+                            installInputServiceHook(loader);
+                            installClipboardHook(loader);
+                            installImeVisibilityHook(loader);
+                        }
+                        if (!retiring && registerBridge(context)) return;
                     }
-                    if (registerBridge(context)) return;
+                    Thread.sleep(200);
                 }
-                SystemClock.sleep(200);
+                if (!retiring) android.util.Log.e("QuickTextSystemBridge", "Timed out waiting for system context");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
             }
-            android.util.Log.e("QuickTextSystemBridge", "Timed out waiting for system context");
         }, "QuickTextSystemBridgeInit");
         thread.setDaemon(true);
+        initializer = thread;
         thread.start();
     }
 
-    private static Context systemContext(ClassLoader loader) {
+    private static Context systemContext() {
         try {
-            Class<?> activityThread = Class.forName("android.app.ActivityThread", false, loader);
+            // ActivityThread belongs to the boot framework; its loader cannot load system services.
+            Class<?> activityThread = Class.forName("android.app.ActivityThread");
             Method current = activityThread.getDeclaredMethod("currentActivityThread");
             current.setAccessible(true);
             Object thread = current.invoke(null);
             if (thread == null) return null;
-            ClassLoader serverLoader = thread.getClass().getClassLoader();
-            if (serverLoader != null) systemServerLoader = serverLoader;
             Method getSystemContext = activityThread.getDeclaredMethod("getSystemContext");
             getSystemContext.setAccessible(true);
             Object context = getSystemContext.invoke(thread);
             return context instanceof Context ? (Context) context : null;
-        } catch (Throwable ignored) {
+        } catch (ReflectiveOperationException ignored) {
             return null;
         }
     }
@@ -306,38 +403,43 @@ public final class SystemBridgeModule extends XposedModule {
         BroadcastReceiver receiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context source, Intent intent) {
-                if (!ACTION.equals(intent.getAction())
+                if (retiring || !ACTION.equals(intent.getAction())
                     || SystemClock.elapsedRealtime() > intent.getLongExtra("expires", 0)) return;
-                // Status checks acknowledge receiver availability without touching input.
+                // Hook readiness is separate from whether the user currently has an editor focused.
                 if (intent.getBooleanExtra("status_only", false)) {
                     if (isOrderedBroadcast()) {
                         setResultCode(Activity.RESULT_OK);
-                        setResultData("ok");
+                        setResultData(!inputHookInstalled ? "restart_required"
+                            : inputMethodManagerService == null ? "waiting_input" : "ready");
                     }
                     return;
                 }
                 PendingResult pending = goAsync();
-                new Thread(() -> {
-                    int code = Activity.RESULT_CANCELED;
-                    String result = null;
-                    try {
-                        String text = intent.getStringExtra("text");
-                        boolean succeeded = intent.getBooleanExtra("back", false)
-                            ? sendBack()
-                            : text != null && !text.isEmpty() && text.length() <= MAX_TEXT_LENGTH
-                                && commitCurrentText(text);
-                        if (succeeded) {
-                            code = Activity.RESULT_OK;
-                            result = "ok";
+                try {
+                    inputWorker.execute(() -> {
+                        int code = Activity.RESULT_CANCELED;
+                        String result = null;
+                        try {
+                            String text = intent.getStringExtra("text");
+                            boolean succeeded = intent.getBooleanExtra("back", false)
+                                ? sendBack()
+                                : text != null && !text.isEmpty() && text.length() <= MAX_TEXT_LENGTH
+                                    && commitCurrentText(text);
+                            if (succeeded) {
+                                code = Activity.RESULT_OK;
+                                result = "ok";
+                            }
+                        } catch (Throwable failure) {
+                            android.util.Log.e("QuickTextSystemBridge", "System input action failed", failure);
+                        } finally {
+                            pending.setResultCode(code);
+                            pending.setResultData(result);
+                            pending.finish();
                         }
-                    } catch (Throwable failure) {
-                        android.util.Log.e("QuickTextSystemBridge", "System input action failed", failure);
-                    } finally {
-                        pending.setResultCode(code);
-                        pending.setResultData(result);
-                        pending.finish();
-                    }
-                }, "QuickTextSystemPaste").start();
+                    });
+                } catch (java.util.concurrent.RejectedExecutionException stopped) {
+                    pending.finish();
+                }
             }
         };
         try {
@@ -367,6 +469,7 @@ public final class SystemBridgeModule extends XposedModule {
         systemContext = null;
         systemReceiver = null;
         inputMethodManagerService = null;
+        currentInputConnection = null;
         if (context == null || receiver == null) return;
         try {
             context.unregisterReceiver(receiver);
@@ -393,17 +496,42 @@ public final class SystemBridgeModule extends XposedModule {
         return Boolean.TRUE.equals(inject.invoke(manager, up, 2));
     }
 
-    private static boolean commitCurrentText(String text) {
+    private static Object currentInputConnection() throws Exception {
+        Object service = inputMethodManagerService;
+        if (service == null) return currentInputConnection;
+        // Read live state after reload, including an editor that was focused before the APK update.
+        Object lock;
         try {
-            Object inputContext = currentInputConnection;
-            Object service = inputMethodManagerService;
-            if (inputContext == null && service != null) {
+            lock = Class.forName("com.android.server.inputmethod.ImfLock", false,
+                service.getClass().getClassLoader());
+        } catch (ClassNotFoundException olderAndroid) {
+            lock = getField(service.getClass(), "mMethodMap", service);
+        }
+        synchronized (lock) {
+            try {
+                return getField(service.getClass(), "mCurInputContext", service);
+            } catch (NoSuchFieldException oldLayoutUnavailable) {
                 try {
-                    inputContext = getField(service.getClass(), "mCurInputContext", service);
-                } catch (NoSuchFieldException ignored) {
-                    // Android 17 moved the connection into UserData.
+                    return getField(service.getClass(), "mCurInputConnection", service);
+                } catch (NoSuchFieldException perUserLayout) {
+                    // Newer releases keep the active connection in UserData instead.
+                }
+                try {
+                    int userId = (Integer) getField(service.getClass(), "mCurrentImeUserId", service);
+                    Method getUserData = service.getClass().getDeclaredMethod("getUserData", int.class);
+                    getUserData.setAccessible(true);
+                    Object userData = getUserData.invoke(service, userId);
+                    return getField(userData.getClass(), "mCurInputConnection", userData);
+                } catch (NoSuchFieldException | NoSuchMethodException unsupportedLayout) {
+                    return currentInputConnection;
                 }
             }
+        }
+    }
+
+    private static boolean commitCurrentText(String text) {
+        try {
+            Object inputContext = currentInputConnection();
             if (inputContext == null) {
                 android.util.Log.w("QuickTextSystemBridge", "Current input connection is null");
                 return false;

@@ -21,16 +21,29 @@ internal object SystemFillEngine {
     private const val SYSTEM_PACKAGE = "android"
     const val MAX_TEXT_LENGTH = 32_768
 
-    suspend fun isModuleActive(context: Context): Boolean = exchange(context, null)
+    enum class ModuleStatus { READY, WAITING_INPUT, RESTART_REQUIRED, UNAVAILABLE }
+
+    internal fun decodeModuleStatus(reply: String?): ModuleStatus = when (reply) {
+        "ready" -> ModuleStatus.READY
+        "waiting_input" -> ModuleStatus.WAITING_INPUT
+        // Older modules only acknowledged the receiver; they did not check their input hooks.
+        "restart_required", "ok" -> ModuleStatus.RESTART_REQUIRED
+        else -> ModuleStatus.UNAVAILABLE
+    }
+
+    suspend fun moduleStatus(context: Context): ModuleStatus = decodeModuleStatus(exchange(context, null))
+
+    suspend fun isModuleActive(context: Context): Boolean =
+        moduleStatus(context) in setOf(ModuleStatus.READY, ModuleStatus.WAITING_INPUT)
 
     suspend fun fill(context: Context, text: String): Boolean {
         if (text.isEmpty() || text.length > MAX_TEXT_LENGTH) return false
-        return exchange(context, text)
+        return exchange(context, text) == "ok"
     }
 
-    suspend fun pressBack(context: Context): Boolean = exchange(context, null, back = true)
+    suspend fun pressBack(context: Context): Boolean = exchange(context, null, back = true) == "ok"
 
-    private suspend fun exchange(context: Context, text: String?, back: Boolean = false): Boolean {
+    private suspend fun exchange(context: Context, text: String?, back: Boolean = false): String? {
         return withTimeoutOrNull(if (text == null) 1_500L else 6_000L) {
             suspendCancellableCoroutine { reply ->
                 val request = Intent(ACTION)
@@ -46,7 +59,7 @@ internal object SystemFillEngine {
                     override fun onReceive(context: Context, intent: Intent) {
                         if (!reply.isActive) return
                         val data = if (resultCode == Activity.RESULT_OK) resultData else null
-                        reply.resume(data == "ok")
+                        reply.resume(data)
                     }
                 }
                 try {
@@ -60,9 +73,9 @@ internal object SystemFillEngine {
                         null
                     )
                 } catch (_: RuntimeException) {
-                    if (reply.isActive) reply.resume(false)
+                    if (reply.isActive) reply.resume(null)
                 }
             }
-        } ?: false
+        }
     }
 }

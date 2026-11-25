@@ -22,17 +22,23 @@ class SystemFillEngineTest {
         val ui = instrumentation.getUiAutomation(
             UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES
         )
-        context.startActivity(
-            Intent()
-                .setClassName("com.quicktext.test", "com.quicktext.ExternalEditorActivity")
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-        )
+        // reuseEditor=true exercises an editor left focused across an APK replacement.
+        // Do not launch, tap or refocus it: the reloaded bridge must recover existing service state.
+        if (InstrumentationRegistry.getArguments().getString("reuseEditor") != "true") {
+            context.startActivity(
+                Intent()
+                    .setClassName("com.quicktext.test", "com.quicktext.ExternalEditorActivity")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            )
+        }
         val deadline = SystemClock.uptimeMillis() + 4_000
         while (focusedEditor(ui.rootInActiveWindow) == null &&
             SystemClock.uptimeMillis() < deadline
         ) delay(100)
         delay(600)
 
+        assertEquals(SystemFillEngine.ModuleStatus.READY, SystemFillEngine.moduleStatus(context))
+        assertEquals("甲乙", focusedEditor(ui.rootInActiveWindow)?.text?.toString())
         val inserted = "中文🙂\n第二行"
         assertTrue(SystemFillEngine.fill(context, inserted))
         var editor: AccessibilityNodeInfo? = null
