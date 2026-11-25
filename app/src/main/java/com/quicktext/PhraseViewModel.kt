@@ -118,7 +118,6 @@ class PhraseViewModel(app: Application) : AndroidViewModel(app) {
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { error.value = "操作失败，请重试" }
     }
-    fun toggleFavorite(p: Phrase) = change { dao.favorite(p.id, !p.favorite) }
     fun delete(p: Phrase, onSuccess: () -> Unit) = change(onSuccess) { dao.delete(p) }
     fun deleteMany(ids: List<Long>, onSuccess: () -> Unit) = change(onSuccess) { dao.deleteMany(ids) }
     fun moveMany(ids: List<Long>, name: String, onSuccess: () -> Unit) =

@@ -59,14 +59,14 @@ class PanelDesignTest {
             waitFor{node("搜索常用语")!=null && node("产品报价")!=null}
             SystemClock.sleep(300)
             ui.takeScreenshot()!!.let{image->java.io.File(inst.targetContext.cacheDir,"panel-light.png").outputStream().use{image.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};image.recycle()}
-            tap("筛选收藏");waitFor{node("收到，稍后回复")!=null && node("产品报价")==null}
-            SystemClock.sleep(250)
             tap("筛选剪贴板");waitFor{node("剪贴板测试词条") != null && node("产品报价") == null}
             SystemClock.sleep(250)
             tap("筛选全部");waitFor{node("产品报价")!=null}
             waitFor { node("筛选界面预览") != null }
             val card = frame!!.getChildAt(0) as android.widget.LinearLayout
-            val strip = card.getChildAt(1) as android.widget.HorizontalScrollView
+            val toolbar = card.getChildAt(0) as android.widget.LinearLayout
+            val slot = toolbar.getChildAt(0) as android.widget.FrameLayout
+            val strip = slot.getChildAt(0) as android.widget.HorizontalScrollView
             val stripLocation = IntArray(2)
             fun swipeCategories(left: Boolean) {
                 inst.waitForIdleSync()

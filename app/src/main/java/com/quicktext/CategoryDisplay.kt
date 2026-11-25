@@ -45,7 +45,7 @@ internal class CategoryDisplay private constructor(context: Context) {
     }
 
     companion object {
-        val builtIn = listOf("全部", "收藏", PhraseDao.CLIPBOARD)
+        val builtIn = listOf("全部", PhraseDao.CLIPBOARD)
         fun label(name: String) = when {
             name == PhraseDao.CLIPBOARD -> "剪贴板"
             name == "剪贴板" -> "剪贴板（自定义）"

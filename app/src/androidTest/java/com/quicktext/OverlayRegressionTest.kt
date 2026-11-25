@@ -123,9 +123,9 @@ class OverlayRegressionTest {
                 QuickTextAccessibilityService.overlay!!.showPanel("回归测试")
             }
             tap("搜索常用语")
-            waitFor { locate("搜索常用语")?.isFocused == true }
+            waitFor { locate("搜索输入框")?.isFocused == true }
             fun searchFor(query: String) {
-                assertTrue(locate("搜索常用语")!!.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,
+                assertTrue(locate("搜索输入框")!!.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,
                     android.os.Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, query) }))
             }
             searchFor("没有这样的词条")

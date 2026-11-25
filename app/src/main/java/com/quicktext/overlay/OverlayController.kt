@@ -149,7 +149,7 @@ class OverlayController(private val context: Context, private val independent: B
                         reveal = Reveal().also { state ->
                             state.progress = revealProgress(dx, outward)
                             stateDirection = direction
-                            openPanel("全部", state)
+                            openPanel(null, state)
                         }
                     } else if (swiped) {
                         reveal?.let { state ->
@@ -215,9 +215,9 @@ class OverlayController(private val context: Context, private val independent: B
         }
     }
 
-    fun showPanel(category: String = "全部") = openPanel(category, null)
+    fun showPanel(category: String? = null) = openPanel(category, null)
 
-    private fun openPanel(category: String, reveal: Reveal?) {
+    private fun openPanel(category: String?, reveal: Reveal?) {
         if (rootInProgress) return
         hidePanel(true)
         opening = scope.launch {
@@ -243,7 +243,7 @@ class OverlayController(private val context: Context, private val independent: B
             frame.addView(card,FrameLayout.LayoutParams(-1,-2))
             val search = EditText(context).apply {
                 hint = "搜索常用语"
-                contentDescription = "搜索常用语"
+                contentDescription = "搜索输入框"
                 setTextColor(color.text)
                 setHintTextColor(color.muted)
                 textSize = 14f
@@ -254,9 +254,9 @@ class OverlayController(private val context: Context, private val independent: B
                 setPadding(dp(14), 0, dp(14), 0)
                 isFocusable = false
                 isClickable = true
+                visibility = View.GONE
             }
-            card.addView(search, LinearLayout.LayoutParams(-1, dp(44)))
-            val filters=LinearLayout(context).apply { setPadding(0,dp(10),0,dp(10)); gravity=Gravity.CENTER_VERTICAL }
+            val filters=LinearLayout(context).apply { gravity=Gravity.CENTER_VERTICAL }
             val categoryScroll = object : HorizontalScrollView(context) {
                 override fun dispatchTouchEvent(event: MotionEvent): Boolean {
                     if (event.actionMasked == MotionEvent.ACTION_DOWN) {
@@ -265,11 +265,27 @@ class OverlayController(private val context: Context, private val independent: B
                     return super.dispatchTouchEvent(event)
                 }
             }.apply {
-                isHorizontalScrollBarEnabled = true
+                isHorizontalScrollBarEnabled = false
                 addView(filters)
             }
-            frame.categoryStrip = categoryScroll
-            card.addView(categoryScroll, LinearLayout.LayoutParams(-1, -2))
+            val searchButton = android.widget.ImageButton(context).apply {
+                setImageResource(com.quicktext.R.drawable.ic_panel_search)
+                imageTintList = android.content.res.ColorStateList.valueOf(color.accent)
+                background = ripple(color.tint, 14, color.accent)
+                contentDescription = "搜索常用语"
+            }
+            val categorySlot = FrameLayout(context).apply {
+                addView(categoryScroll, FrameLayout.LayoutParams(-1, -1))
+                addView(search, FrameLayout.LayoutParams(-1, -1))
+            }
+            val toolbar = LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), 0, dp(8))
+                addView(categorySlot, LinearLayout.LayoutParams(0, dp(44), 1f))
+                addView(searchButton, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(8) })
+            }
+            frame.categoryStrip = toolbar
+            card.addView(toolbar, LinearLayout.LayoutParams(-1, -2))
             val rows=LinearLayout(context).apply { orientation=LinearLayout.VERTICAL }
             val scroll=ScrollView(context).apply { isFillViewport=false; isVerticalScrollBarEnabled=false; addView(rows) }
             card.addView(scroll,LinearLayout.LayoutParams(-1,dp(56)))
@@ -293,16 +309,15 @@ class OverlayController(private val context: Context, private val independent: B
             }
             var activeCategory = category
             var renderedFilters: Pair<List<String>, String>? = null
-            fun load(requested: String) {
+            fun load(requested: String?) {
                         if (panel !== frame) return
                         val categories = cachedCategories
                         val selected = requested.takeIf { it in categories } ?: categories.firstOrNull() ?: "全部"
-                        activeCategory = selected
+                        if (categories.isNotEmpty()) activeCategory = selected
                         val query = search.text.toString().trim()
                         val source = if (selected == PhraseDao.CLIPBOARD) cachedClips else cachedPhrases
                         val phrases = source.filter {
-                            (selected == "全部" || selected == PhraseDao.CLIPBOARD ||
-                                (selected == "收藏" && it.favorite) || it.category == selected) &&
+                            (selected == "全部" || selected == PhraseDao.CLIPBOARD || it.category == selected) &&
                                 (query.isEmpty() || it.title.contains(query, ignoreCase = true) || it.content.contains(query, ignoreCase = true))
                         }
                         if (renderedFilters != categories to selected) {
@@ -311,18 +326,18 @@ class OverlayController(private val context: Context, private val independent: B
                         var selectedChip: View? = null
                         categories.forEach { name ->
                             val label = com.quicktext.CategoryDisplay.label(name)
-                            val chip = text(label, 12, if (name == selected) color.accent else color.muted, name == selected).apply {
+                            val chip = text(label, 14, if (name == selected) color.accent else color.muted, name == selected).apply {
                                 gravity = Gravity.CENTER
-                                setPadding(dp(12), 0, dp(12), 0)
+                                setPadding(dp(15), 0, dp(15), 0)
                                 maxWidth = dp(160)
                                 maxLines = 1
                                 ellipsize = android.text.TextUtils.TruncateAt.END
-                                background = ripple(if (name == selected) color.tint else Color.TRANSPARENT, 16, color.accent)
+                                background = ripple(if (name == selected) color.tint else color.row, 14, color.accent)
                                 contentDescription = "筛选$label"
                                 isSelected = name == selected
                                 setOnClickListener { load(name) }
                             }
-                            filters.addView(chip, LinearLayout.LayoutParams(-2, dp(36)).apply { marginEnd = dp(6) })
+                            filters.addView(chip, LinearLayout.LayoutParams(-2, dp(44)).apply { marginEnd = dp(6) })
                             if (name == selected) selectedChip = chip
                         }
                         categoryScroll.post {
@@ -503,16 +518,60 @@ class OverlayController(private val context: Context, private val independent: B
                     if (frame.isAttachedToWindow) wm.updateViewLayout(frame, layout)
                 }
             }
-            search.setOnClickListener {
+            fun focusSearch() {
                 if (!searchActive) scope.launch {
                     capture.await()
-                    if (panel !== frame || searchActive) return@launch
+                    if (panel !== frame || searchActive || search.visibility != View.VISIBLE) return@launch
                     focusCheck?.cancel()
                     searchActive = true
                     layout.flags = layout.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
                     wm.updateViewLayout(frame, layout)
                     search.isFocusableInTouchMode = true
                     search.requestFocus()
+                }
+            }
+            search.setOnClickListener { focusSearch() }
+            var searchExpanded = false
+            var searchReveal = 0f
+            var searchAnimation: android.animation.ValueAnimator? = null
+            searchButton.setOnClickListener {
+                val expanding = !searchExpanded
+                searchExpanded = expanding
+                searchAnimation?.cancel()
+                if (!expanding) endSearch?.invoke()
+                categoryScroll.visibility = View.VISIBLE
+                categoryScroll.importantForAccessibility = if (expanding)
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                search.visibility = View.VISIBLE
+                searchButton.setImageResource(if (expanding) com.quicktext.R.drawable.ic_panel_close
+                    else com.quicktext.R.drawable.ic_panel_search)
+                searchButton.contentDescription = if (expanding) "关闭搜索" else "搜索常用语"
+                fun render(progress: Float) {
+                    searchReveal = progress
+                    val right = categorySlot.width
+                    search.clipBounds = android.graphics.Rect((right * (1f - progress)).toInt(), 0, right, categorySlot.height)
+                    categoryScroll.alpha = 1f - progress
+                }
+                render(searchReveal)
+                searchAnimation = android.animation.ValueAnimator.ofFloat(searchReveal, if (expanding) 1f else 0f).apply {
+                    duration = 180
+                    addUpdateListener { render(it.animatedValue as Float) }
+                    addListener(object : android.animation.AnimatorListenerAdapter() {
+                        private var cancelled = false
+                        override fun onAnimationCancel(animation: android.animation.Animator) { cancelled = true }
+                        override fun onAnimationEnd(animation: android.animation.Animator) {
+                            if (cancelled || panel !== frame) return
+                            search.clipBounds = null
+                            if (expanding) {
+                                categoryScroll.visibility = View.INVISIBLE
+                                focusSearch()
+                            } else {
+                                search.visibility = View.GONE
+                                search.text.clear()
+                            }
+                        }
+                    })
+                    start()
                 }
             }
             search.onFocusChangeListener = View.OnFocusChangeListener { _, focused ->
