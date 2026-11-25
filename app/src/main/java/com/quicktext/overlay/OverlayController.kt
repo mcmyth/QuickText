@@ -12,7 +12,6 @@ import android.os.Looper
 import android.content.res.Configuration
 import android.graphics.Rect
 import com.quicktext.ServiceRuntime
-import com.quicktext.RootAccess
 import com.quicktext.fill.SystemFillEngine
 import kotlin.math.abs
 import com.quicktext.accessibility.QuickTextAccessibilityService
@@ -34,8 +33,6 @@ class OverlayController(private val context: Context, private val independent: B
     private var focusCheck: Job? = null
     private var filling: Job? = null
     private var searchActive = false
-    private var rootInProgress = false
-    private var rootCloseRequested = false
     private var endSearch: (() -> Unit)? = null
     private var updatePanel: (() -> Unit)? = null
     private var cachedCategories = emptyList<String>()
@@ -90,7 +87,90 @@ class OverlayController(private val context: Context, private val independent: B
         p.y = (heightRatio * (height - p.height)).toInt().coerceIn(dp(32), (height-p.height-dp(32)).coerceAtLeast(dp(32)))
         wm.updateViewLayout(view, p)
     }
-    fun onConfigurationChanged() { hidePanel(true); positionHandle() }
+    fun onConfigurationChanged() { hidePanel(true); positionHandle(); refreshHandleVisibility() }
+    private var keyboardProbe: View? = null
+    private var imeVisibilityReceiver: android.content.BroadcastReceiver? = null
+    private var lastImeBroadcastAt: Long? = null
+
+    fun refreshHandleVisibility() {
+        if (!IndependentOverlayService.edgeHandleEnabled(context)) {
+            stopKeyboardProbe()
+            hideHandle()
+        } else if (!IndependentOverlayService.keyboardOnly(context)) {
+            stopKeyboardProbe()
+            showHandle()
+        } else if (independent) {
+            if (keyboardProbe == null) {
+                hideHandle()
+                startKeyboardProbe()
+            }
+        } else if (QuickTextAccessibilityService.instance?.isKeyboardVisible() == true) {
+            showHandle()
+        } else {
+            hideHandle()
+        }
+    }
+
+    private fun startKeyboardProbe() {
+        registerImeVisibilityReceiver()
+        val probe = View(context).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        fun update(insets: android.view.WindowInsets?) {
+            if (keyboardProbe !== probe || !probe.isAttachedToWindow) return
+            val reportedAt = lastImeBroadcastAt
+            if (reportedAt != null && android.os.SystemClock.elapsedRealtime() - reportedAt < 350) return
+            val visible = if (android.os.Build.VERSION.SDK_INT >= 30) {
+                insets?.isVisible(android.view.WindowInsets.Type.ime()) == true
+            } else {
+                val frame = android.graphics.Rect()
+                probe.getWindowVisibleDisplayFrame(frame)
+                screenSize().second - frame.bottom > dp(100)
+            }
+            if (visible) showHandle() else hideHandle()
+        }
+        probe.setOnApplyWindowInsetsListener { _, insets -> update(insets); insets }
+        probe.viewTreeObserver.addOnGlobalLayoutListener { update(probe.rootWindowInsets) }
+        keyboardProbe = probe
+        try {
+            wm.addView(probe, params(1, 1).apply {
+                gravity = Gravity.TOP or Gravity.START
+                flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            })
+        } catch (_: SecurityException) {
+            keyboardProbe = null
+        }
+    }
+
+    private fun stopKeyboardProbe() {
+        imeVisibilityReceiver?.let(context::unregisterReceiver)
+        imeVisibilityReceiver = null
+        lastImeBroadcastAt = null
+        val probe = keyboardProbe ?: return
+        keyboardProbe = null
+        remove(probe)
+    }
+
+    private fun registerImeVisibilityReceiver() {
+        if (imeVisibilityReceiver != null) return
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: android.content.Intent) {
+                if (imeVisibilityReceiver !== this || !intent.hasExtra("visible")) return
+                lastImeBroadcastAt = android.os.SystemClock.elapsedRealtime()
+                if (intent.getBooleanExtra("visible", false)) showHandle() else hideHandle()
+            }
+        }
+        val filter = android.content.IntentFilter("com.quicktext.IME_VISIBILITY")
+        val senderPermission = "android.permission.MANAGE_USERS"
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            context.registerReceiver(receiver, filter, senderPermission, null, Context.RECEIVER_EXPORTED)
+        } else {
+            context.registerReceiver(receiver, filter, senderPermission, null)
+        }
+        imeVisibilityReceiver = receiver
+    }
     private fun params(w: Int, h: Int) = WindowManager.LayoutParams(w, h,
         if (independent) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
@@ -218,12 +298,9 @@ class OverlayController(private val context: Context, private val independent: B
     fun showPanel(category: String? = null) = openPanel(category, null)
 
     private fun openPanel(category: String?, reveal: Reveal?) {
-        if (rootInProgress) return
         hidePanel(true)
         opening = scope.launch {
-            // Root 独立模式不读取无障碍节点；悬浮窗始终保持不抢焦点，Root input 命令会发送给原应用。
             val service = if (independent) null else QuickTextAccessibilityService.instance ?: return@launch
-            val xposedMode = independent && SystemFillEngine.selected(context)
             val capture = scope.async { service?.captureTarget() }
             targetCapture = capture
             val color = palette()
@@ -294,15 +371,7 @@ class OverlayController(private val context: Context, private val independent: B
             val footer=LinearLayout(context).apply { gravity=Gravity.CENTER_VERTICAL; setPadding(dp(4),dp(10),dp(4),dp(2)) }
             val count=text("",11,color.muted)
             footer.addView(count,LinearLayout.LayoutParams(0,-2,1f))
-            val rootMode = RootAccess.enabled(context)
-            val independentRoot = independent && ServiceRuntime.selectedMode(context) == "Root"
-            footer.addView(text(when {
-                xposedMode -> "系统框架注入"
-                independentRoot && !rootMode -> "Root 未获授权"
-                rootMode -> "Root 直接粘贴"
-                independent -> "点选复制"
-                else -> "点选即填入"
-            }, 11, color.muted))
+            footer.addView(text(if (independent) "系统框架注入" else "点选即填入", 11, color.muted))
             card.addView(footer)
             fun message(value:String,error:Boolean=false) {
                 status.text=value;status.setTextColor(if(error)color.error else color.muted);status.visibility=View.VISIBLE
@@ -380,7 +449,7 @@ class OverlayController(private val context: Context, private val independent: B
                             row.setOnClickListener {
                                 if(panel!==frame || filling?.isActive==true)return@setOnClickListener
                                 endSearch?.invoke()
-                                if (xposedMode) {
+                                if (independent) {
                                     filling = scope.launch {
                                         val success = try {
                                             SystemFillEngine.fill(context, phrase.content)
@@ -395,39 +464,13 @@ class OverlayController(private val context: Context, private val independent: B
                                     }
                                     return@setOnClickListener
                                 }
-                                if (independentRoot) {
-                                    if (!RootAccess.enabled(context)) {
-                                        message("Root 未获授权。请在 QuickText 设置中检测并授权。", true)
-                                        return@setOnClickListener
-                                    }
-                                    message("正在填充…")
-                                    filling = scope.launch {
-                                        val success = try { fillWithRootDirect(frame, phrase.content) }
-                                        catch (e: CancellationException) { throw e }
-                                        catch (e: Exception) { false }
-                                        if (panel !== frame) return@launch
-                                        if (success) hidePanel() else message("Root 直接粘贴未执行，请检查授权和原输入框", true)
-                                    }
-                                    return@setOnClickListener
-                                }
-                                if (independent) {
-                                    val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
-                                    try {
-                                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("QuickText", phrase.content))
-                                        android.widget.Toast.makeText(context, "已复制，请在原输入框粘贴", android.widget.Toast.LENGTH_SHORT).show()
-                                        hidePanel()
-                                    } catch (_: SecurityException) {
-                                        message("无法写入剪贴板", true)
-                                    }
-                                    return@setOnClickListener
-                                }
                                 if (service == null) return@setOnClickListener
                                 message("正在填充…")
                                 filling=scope.launch {
                                     val success=try {
                                         capture.await()
                                         if (panel !== frame) return@launch
-                                        if (rootMode) fillWithRoot(frame, service, phrase.content) else service.fill(phrase.content)
+                                        service.fill(phrase.content)
                                     }
                                         catch(e:CancellationException){throw e}
                                         catch(e:Exception){if(panel===frame)message("服务暂不可用，请重试",true);return@launch}
@@ -601,78 +644,6 @@ class OverlayController(private val context: Context, private val independent: B
         }
     }
 
-    private suspend fun fillWithRoot(
-        frame: DismissiblePanel,
-        service: QuickTextAccessibilityService,
-        content: String
-    ): Boolean {
-        rootInProgress = true
-        rootCloseRequested = false
-        suspend fun withClipboardFocus(action: suspend () -> Boolean): Boolean = withContext(Dispatchers.Main.immediate) {
-            if (panel !== frame || !frame.isAttachedToWindow) return@withContext false
-            val layout = frame.layoutParams as WindowManager.LayoutParams
-            val originalFlags = layout.flags
-            try {
-                layout.flags = (originalFlags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()) or
-                    WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
-                frame.isFocusableInTouchMode = true
-                frame.requestFocus()
-                wm.updateViewLayout(frame, layout)
-                for (attempt in 1..10) {
-                    if (panel !== frame || !frame.isAttachedToWindow) return@withContext false
-                    if (frame.hasWindowFocus()) return@withContext action()
-                    delay(20)
-                }
-                false
-            } finally {
-                frame.clearFocus()
-                frame.isFocusable = false
-                layout.flags = originalFlags
-                if (frame.isAttachedToWindow) wm.updateViewLayout(frame, layout)
-            }
-        }
-        val clipboard = com.quicktext.fill.RootClipboardSession(context, content, ::withClipboardFocus)
-        try {
-            return service.fillWithRoot(content, stageClipboard = {
-                clipboard.stage { frame.hasWindowFocus() && !rootCloseRequested }
-            }, shouldContinue = { withContext(Dispatchers.Main.immediate) { panel === frame && !rootCloseRequested } })
-        } finally {
-            try {
-                val restored = withContext(NonCancellable) { clipboard.restore() }
-                if (!restored && panel === frame) {
-                    Toast.makeText(context, "未能恢复原剪贴板，请检查剪贴板内容", Toast.LENGTH_LONG).show()
-                }
-            } finally {
-                rootInProgress = false
-                if (rootCloseRequested && panel === frame) hidePanel()
-            }
-        }
-    }
-
-    /**
-     * 不启用无障碍时的 Root 填充：面板从不获取输入焦点，故 input 的粘贴事件仍由原应用接收。
-     * 此路径无法读取或验证第三方输入框，用户必须先手动点入普通文本框。
-     */
-    private suspend fun fillWithRootDirect(frame: DismissiblePanel, content: String): Boolean {
-        rootInProgress = true
-        rootCloseRequested = false
-        val clipboard = com.quicktext.fill.RootClipboardSession(context, content) { action -> action() }
-        try {
-            if (panel !== frame || !frame.isAttachedToWindow) return false
-            if (!clipboard.stage { panel === frame && frame.isAttachedToWindow && !rootCloseRequested }) return false
-            if (panel !== frame || rootCloseRequested) return false
-            val sent = RootAccess.paste()
-            // input 的 keyevent 是异步分发的；短暂保留临时剪贴板后再恢复用户原内容。
-            if (sent) delay(140)
-            return sent
-        } finally {
-            try { withContext(NonCancellable) { clipboard.restore() } }
-            finally {
-                rootInProgress = false
-                if (rootCloseRequested && panel === frame) hidePanel()
-            }
-        }
-    }
     private class DismissiblePanel(context: Context, private val edge: Int) : FrameLayout(context) {
         var onDismiss: (() -> Unit)? = null
         var onOutside: ((MotionEvent) -> Unit)? = null
@@ -813,10 +784,6 @@ class OverlayController(private val context: Context, private val independent: B
         if(bold)typeface=android.graphics.Typeface.create("sans-serif-medium",android.graphics.Typeface.NORMAL)
     }
     fun hidePanel(immediate:Boolean=false) {
-        if (rootInProgress && !immediate) {
-            rootCloseRequested = true
-            return
-        }
         focusCheck?.cancel(); focusCheck = null
         targetCapture?.cancel(); targetCapture = null
         if (!independent) QuickTextAccessibilityService.instance?.releasePanelNode()
@@ -841,6 +808,6 @@ class OverlayController(private val context: Context, private val independent: B
         }
     }
     fun toggle() { if (panel != null || opening?.isActive == true) hidePanel() else showPanel() }
-    fun removeAll() { hidePanel(true); hideHandle(); scope.cancel() }
+    fun removeAll() { stopKeyboardProbe(); hidePanel(true); hideHandle(); scope.cancel() }
     private fun dp(v: Int) = (v * context.resources.displayMetrics.density).toInt()
 }

@@ -6,9 +6,9 @@ import kotlinx.coroutines.flow.asStateFlow
 data class ServiceState(val connected: Boolean = false, val handleVisible: Boolean = false)
 object ServiceRuntime {
     internal fun selectedMode(context: android.content.Context): String =
-        context.getSharedPreferences("fill_mode", 0).getString("mode", null) ?: when {
-            com.quicktext.fill.SystemFillEngine.selected(context) -> "LSPosed"
-            RootAccess.selected(context) -> "Root"
+        when (val saved = context.getSharedPreferences("fill_mode", 0).getString("mode", null)) {
+            "LSPosed", "无障碍" -> saved
+            null -> if (com.quicktext.fill.SystemFillEngine.selected(context)) "LSPosed" else ""
             else -> ""
         }
 

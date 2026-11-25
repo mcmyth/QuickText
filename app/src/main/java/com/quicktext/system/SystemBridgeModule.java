@@ -24,6 +24,8 @@ public final class SystemBridgeModule extends XposedModule {
     private static final String ACTION = "com.quicktext.LSPOSED_SYSTEM_FILL";
     private static final String PERMISSION = "com.quicktext.permission.SYSTEM_FILL";
     private static final String CLIPBOARD_ACTION = "com.quicktext.CLIPBOARD_CAPTURED";
+    private static final String IME_VISIBILITY_ACTION = "com.quicktext.IME_VISIBILITY";
+    private static final int IME_VISIBLE = 1 << 1;
     private static final int MAX_TEXT_LENGTH = 32_768;
     private static final int MAX_CLIPBOARD_TEXT_LENGTH = 100_000;
     private static Context systemContext;
@@ -33,6 +35,7 @@ public final class SystemBridgeModule extends XposedModule {
     private static volatile Object currentInputConnection;
     private static volatile boolean inputHookInstalled;
     private static volatile boolean clipboardHookInstalled;
+    private static boolean imeVisibilityHookInstalled;
     private static String lastClipboardText;
     private static long lastClipboardAt;
 
@@ -41,6 +44,7 @@ public final class SystemBridgeModule extends XposedModule {
         systemServerLoader = param.getClassLoader();
         installInputServiceHook(systemServerLoader);
         installClipboardHook(systemServerLoader);
+        installImeVisibilityHook(systemServerLoader);
         startBridge(param.getClassLoader());
     }
 
@@ -53,6 +57,10 @@ public final class SystemBridgeModule extends XposedModule {
     @Override
     public void onHotReloaded(HotReloadedParam param) {
         if (param.isSystemServer()) {
+            android.os.Looper mainLooper = android.os.Looper.getMainLooper();
+            if (mainLooper != null) {
+                installImeVisibilityHook(mainLooper.getThread().getContextClassLoader());
+            }
             ClassLoader loader = SystemBridgeModule.class.getClassLoader();
             startBridge(loader);
         }
@@ -99,6 +107,54 @@ public final class SystemBridgeModule extends XposedModule {
             );
         } catch (Throwable failure) {
             android.util.Log.e("QuickTextSystemBridge", "Unable to hook input service", failure);
+        }
+    }
+
+    private synchronized void installImeVisibilityHook(ClassLoader loader) {
+        if (loader == null || imeVisibilityHookInstalled) return;
+        try {
+            Class<?> service = Class.forName(
+                "com.android.server.statusbar.StatusBarManagerService", false, loader
+            );
+            for (Method method : service.getDeclaredMethods()) {
+                if (!"setImeWindowStatus".equals(method.getName())) continue;
+                Class<?>[] args = method.getParameterTypes();
+                if (args.length < 4 || args[0] != int.class) continue;
+                int visibilityIndex = args[1] == android.os.IBinder.class ? 2 : 1;
+                if (args.length <= visibilityIndex + 2 || args[visibilityIndex] != int.class
+                    || args[visibilityIndex + 1] != int.class || args[visibilityIndex + 2] != boolean.class) continue;
+                hook(method).intercept(chain -> {
+                    Object result = chain.proceed();
+                    if ((Integer) chain.getArg(0) == android.view.Display.DEFAULT_DISPLAY) {
+                        boolean visible = ((Integer) chain.getArg(visibilityIndex) & IME_VISIBLE) != 0;
+                        publishImeVisibility(visible);
+                    }
+                    return result;
+                });
+                imeVisibilityHookInstalled = true;
+            }
+            android.util.Log.i("QuickTextSystemBridge", "Status bar IME observer=" + imeVisibilityHookInstalled);
+        } catch (Throwable failure) {
+            android.util.Log.w("QuickTextSystemBridge", "Status bar IME observer unavailable", failure);
+        }
+    }
+
+    private static void publishImeVisibility(boolean visible) {
+        Context context = systemContext;
+        if (context == null) return;
+        try {
+            context.getMainExecutor().execute(() -> {
+                if (systemContext != context) return;
+                try {
+                    context.sendBroadcast(new Intent(IME_VISIBILITY_ACTION)
+                        .setPackage("com.quicktext")
+                        .putExtra("visible", visible));
+                } catch (RuntimeException failure) {
+                    android.util.Log.w("QuickTextSystemBridge", "Could not report IME visibility", failure);
+                }
+            });
+        } catch (RuntimeException failure) {
+            android.util.Log.w("QuickTextSystemBridge", "Could not schedule IME visibility", failure);
         }
     }
 

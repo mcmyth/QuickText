@@ -7,10 +7,8 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.res.Configuration
-import android.provider.Settings
 import com.quicktext.MainActivity
-import com.quicktext.RootAccess
-import com.quicktext.fill.SystemFillEngine
+import com.quicktext.BackgroundSettings
 import kotlinx.coroutines.flow.MutableStateFlow
 
 class IndependentOverlayService : Service() {
@@ -18,7 +16,7 @@ class IndependentOverlayService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val mode = com.quicktext.ServiceRuntime.selectedMode(this)
-        if (intent?.action == STOP || !Settings.canDrawOverlays(this) || mode !in setOf("Root", "LSPosed")) {
+        if (intent?.action == STOP || !BackgroundSettings.needsService(this)) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -29,22 +27,20 @@ class IndependentOverlayService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val overlayMode = mode == "LSPosed"
         startForeground(41, Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_menu_edit)
-            .setContentTitle("QuickText 独立悬浮面板")
-            .setContentText(when {
-                SystemFillEngine.selected(this) -> "点选词条，由系统框架直接填入原输入框"
-                RootAccess.enabled(this) -> "点选词条，直接粘贴到原输入框"
-                else -> "点击词条复制，在原应用中手动粘贴"
-            })
+            .setContentTitle(if (overlayMode) "QuickText 独立悬浮面板" else "QuickText 正在运行")
+            .setContentText(if (overlayMode) "LSPosed 模式 · 点击打开设置" else "无障碍模式 · 点击打开设置")
             .setContentIntent(open)
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, "关闭", stop).build())
             .build())
-        if (controller == null) {
+        if (!overlayMode) clearPanel()
+        if (overlayMode && controller == null) {
             val overlay = OverlayController(this, independent = true)
             try {
-                if (!SystemFillEngine.selected(this) || edgeHandleEnabled(this)) overlay.showHandle()
+                overlay.refreshHandleVisibility()
                 controller = overlay
                 running.value = true
             } catch (_: SecurityException) {
@@ -52,7 +48,7 @@ class IndependentOverlayService : Service() {
                 stopSelf()
             }
         }
-        return START_NOT_STICKY
+        return if (BackgroundSettings.keepAlive(this)) START_STICKY else START_NOT_STICKY
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -78,6 +74,14 @@ class IndependentOverlayService : Service() {
         internal fun setEdgeHandleEnabled(context: android.content.Context, enabled: Boolean) {
             context.getSharedPreferences("overlay_settings", MODE_PRIVATE).edit()
                 .putBoolean("edge_handle", enabled).apply()
+        }
+
+        internal fun keyboardOnly(context: android.content.Context): Boolean =
+            context.getSharedPreferences("overlay_settings", MODE_PRIVATE).getBoolean("keyboard_only", false)
+
+        internal fun setKeyboardOnly(context: android.content.Context, enabled: Boolean) {
+            context.getSharedPreferences("overlay_settings", MODE_PRIVATE).edit()
+                .putBoolean("keyboard_only", enabled).apply()
         }
 
         private const val CHANNEL = "quicktext_independent"
