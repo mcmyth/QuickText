@@ -53,30 +53,30 @@ class HandleGestureTest {
             Settings.Secure.putString(resolver,key,enabled);Settings.Secure.putInt(resolver,"accessibility_enabled",1)
             waitFor{ServiceRuntime.state.value.connected}
             val main=inst.startActivitySync(Intent(inst.targetContext,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            waitFor{node("已启用无障碍")!=null}
+            waitFor{node(inst.targetContext.getString(R.string.accessibility_active))!=null}
             Settings.Secure.putString(resolver,key,other)
-            waitFor{!ServiceRuntime.state.value.connected && node("未激活")!=null}
+            waitFor{!ServiceRuntime.state.value.connected && node(inst.targetContext.getString(R.string.accessibility_inactive))!=null}
             Settings.Secure.putString(resolver,key,enabled)
-            waitFor{ServiceRuntime.state.value.connected && node("已启用无障碍")!=null}
+            waitFor{ServiceRuntime.state.value.connected && node(inst.targetContext.getString(R.string.accessibility_active))!=null}
             val activity=inst.startActivitySync(Intent(inst.targetContext,FillTestActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as FillTestActivity
             inst.runOnMainSync{activity.editor.requestFocus()}
             val displaySize = android.graphics.Point()
             @Suppress("DEPRECATION")
             activity.windowManager.defaultDisplay.getRealSize(displaySize)
             val size = Rect(0, 0, displaySize.x, displaySize.y)
-            var bar=bounds("QuickText 入口")
+            var bar=bounds(inst.targetContext.getString(R.string.overlay_handle_description))
             gesture(bar.exactCenterX(),bar.exactCenterY(),size.left+bar.width()/2f,size.top+size.height()*.35f,true)
-            waitFor{bounds("QuickText 入口").left<=size.left+5}
+            waitFor{bounds(inst.targetContext.getString(R.string.overlay_handle_description)).left<=size.left+5}
             assertTrue(inst.targetContext.getSharedPreferences("quicktext_overlay",0).getBoolean("left_edge",false))
-            bar=bounds("QuickText 入口")
+            bar=bounds(inst.targetContext.getString(R.string.overlay_handle_description))
             // 左边缘向外滑出，仍然可以唤出面板。
             gesture(bar.exactCenterX(),bar.exactCenterY(),1f,bar.exactCenterY())
-            waitFor{node("搜索常用语")!=null};inst.runOnMainSync{assertTrue(activity.editor.hasFocus())};tap("QuickText 入口")
-            bar=bounds("QuickText 入口")
+            waitFor{node(inst.targetContext.getString(R.string.search_phrases))!=null};inst.runOnMainSync{assertTrue(activity.editor.hasFocus())};tap(inst.targetContext.getString(R.string.overlay_handle_description))
+            bar=bounds(inst.targetContext.getString(R.string.overlay_handle_description))
             gesture(bar.exactCenterX(),bar.exactCenterY(),size.right-bar.width()/2f,size.top+size.height()*.55f,true)
-            waitFor{bounds("QuickText 入口").right>=size.right-5}
+            waitFor{bounds(inst.targetContext.getString(R.string.overlay_handle_description)).right>=size.right-5}
             assertFalse(inst.targetContext.getSharedPreferences("quicktext_overlay",0).getBoolean("left_edge",true))
-            bar=bounds("QuickText 入口")
+            bar=bounds(inst.targetContext.getString(R.string.overlay_handle_description))
             val down = SystemClock.uptimeMillis()
             val x = bar.exactCenterX()
             val y = bar.exactCenterY()
@@ -108,19 +108,19 @@ class HandleGestureTest {
             send(MotionEvent.ACTION_MOVE, x - bar.width(), y, down)
             waitFor { (previewX() ?: startOffset) < startOffset }
             send(MotionEvent.ACTION_UP, x - bar.width() * 2, y, down)
-            waitFor{node("搜索常用语")!=null}
+            waitFor{node(inst.targetContext.getString(R.string.search_phrases))!=null}
             assertEquals("面板从跟手到落位不应改变高度坐标", startY, panelY())
-            tap("QuickText 入口")
-            bar=bounds("QuickText 入口")
+            tap(inst.targetContext.getString(R.string.overlay_handle_description))
+            bar=bounds(inst.targetContext.getString(R.string.overlay_handle_description))
             gesture(bar.exactCenterX(),bar.exactCenterY(),size.right-1f,bar.exactCenterY())
-            waitFor{node("搜索常用语")!=null};tap("QuickText 入口")
-            val saved=bounds("QuickText 入口")
+            waitFor{node(inst.targetContext.getString(R.string.search_phrases))!=null};tap(inst.targetContext.getString(R.string.overlay_handle_description))
+            val saved=bounds(inst.targetContext.getString(R.string.overlay_handle_description))
             // 新建控制器模拟服务重连，验证持久化位置恢复。
             inst.runOnMainSync{
                 QuickTextAccessibilityService.overlay!!.removeAll()
                 QuickTextAccessibilityService.overlay=com.quicktext.overlay.OverlayController(QuickTextAccessibilityService.instance!!).also{it.showHandle()}
             }
-            val restored=bounds("QuickText 入口")
+            val restored=bounds(inst.targetContext.getString(R.string.overlay_handle_description))
             assertEquals(saved.left,restored.left);assertEquals(saved.top,restored.top)
             inst.runOnMainSync{activity.finish();main.finish()}
         } finally { Settings.Secure.putString(resolver,key,enabled);ui.dropShellPermissionIdentity() }

@@ -2,6 +2,8 @@ package com.quicktext
 
 import com.quicktext.fill.SystemFillEngine.ModuleStatus
 
+import com.quicktext.overlay.IndependentOverlayService
+import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -29,6 +31,8 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -78,6 +82,20 @@ class MainActivity : ComponentActivity() {
     private val clipboard by lazy { getSystemService(ClipboardManager::class.java) }
     private var lastSeenClip: String? = null
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener { readClipboard() }
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppLanguage.localizedContext(newBase))
+    }
+
+    private fun selectLanguage(language: AppLanguage) {
+        if (language == AppLanguage.selected(this)) return
+        AppLanguage.select(this, language)
+        if (Build.VERSION.SDK_INT < 33) {
+            QuickTextAccessibilityService.overlay?.onConfigurationChanged()
+            IndependentOverlayService.controller?.onConfigurationChanged()
+            recreate()
+        }
+    }
 
     override fun onStart() {
         super.onStart()
@@ -163,6 +181,9 @@ class MainActivity : ComponentActivity() {
             if (mode == next) return
             com.quicktext.overlay.IndependentOverlayService.clearPanel()
             stopService(overlayService)
+            if (next != "LSPosed" && vm.category.value == PhraseDao.CLIPBOARD) {
+                vm.category.value = "全部"
+            }
             ServiceRuntime.selectMode(this@MainActivity, next)
             QuickTextAccessibilityService.instance?.updatePanelMode()
             mode = next
@@ -201,18 +222,18 @@ class MainActivity : ComponentActivity() {
         }
         val status = when (mode) {
             "无障碍" -> when {
-                active -> "无障碍 · 已激活"
-                authorized -> "无障碍 · 等待连接"
-                else -> "无障碍 · 未启用"
+                active -> getString(R.string.accessibility_active)
+                authorized -> getString(R.string.accessibility_connecting)
+                else -> getString(R.string.accessibility_inactive)
             }
             "LSPosed" -> when (moduleStatus) {
-                null -> "LSPosed · 正在检测模块"
-                ModuleStatus.UNAVAILABLE -> "LSPosed · 模块未响应"
-                ModuleStatus.RESTART_REQUIRED -> "LSPosed · 需要重启设备"
-                ModuleStatus.WAITING_INPUT -> "LSPosed · 请点击目标输入框"
-                ModuleStatus.READY -> "LSPosed · 填充服务就绪"
+                null -> getString(R.string.lsposed_checking)
+                ModuleStatus.UNAVAILABLE -> getString(R.string.lsposed_offline)
+                ModuleStatus.RESTART_REQUIRED -> getString(R.string.lsposed_restart)
+                ModuleStatus.WAITING_INPUT -> getString(R.string.lsposed_focus)
+                ModuleStatus.READY -> getString(R.string.lsposed_ready)
             }
-            else -> "尚未选择填充模式"
+            else -> getString(R.string.no_fill_mode)
         }
         LaunchedEffect(mode, service.connected, lifecycle) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -240,14 +261,14 @@ class MainActivity : ComponentActivity() {
                     exit = shrinkVertically(tween(150)) + fadeOut(tween(90))
                 ) {
                     NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
-                        NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = { Icon(Icons.AutoMirrored.Filled.List, null) }, label = { Text("常用语") })
-                        NavigationBarItem(selected = tab == 1, onClick = { tab = 1 }, icon = { Icon(Icons.Default.Settings, null) }, label = { Text("设置") })
+                        NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = { Icon(Icons.AutoMirrored.Filled.List, null) }, label = { Text(getString(R.string.phrases)) })
+                        NavigationBarItem(selected = tab == 1, onClick = { tab = 1 }, icon = { Icon(Icons.Default.Settings, null) }, label = { Text(getString(R.string.settings)) })
                     }
                 }
             },
             floatingActionButton = {
-                if (tab == 0 && listCategory != PhraseDao.CLIPBOARD && editing == null && !testing && !managingCategories) ExtendedFloatingActionButton(onClick = { editing = Phrase("", "", "全部", false) }, icon = { Icon(Icons.Default.Add, null) }, text = { Text("新增常用语") }, modifier = Modifier.zIndex(2f).clearAndSetSemantics {
-                    contentDescription = "新增常用语"; role = Role.Button
+                if (tab == 0 && listCategory != PhraseDao.CLIPBOARD && editing == null && !testing && !managingCategories) ExtendedFloatingActionButton(onClick = { editing = Phrase("", "", "全部", false) }, icon = { Icon(Icons.Default.Add, null) }, text = { Text(getString(R.string.add_phrase)) }, modifier = Modifier.zIndex(2f).clearAndSetSemantics {
+                    contentDescription = getString(R.string.add_phrase); role = Role.Button
                     onClick { editing = Phrase("", "", "全部", false); true }
                 })
             }
@@ -262,7 +283,7 @@ class MainActivity : ComponentActivity() {
                 } else {
                     (fadeIn(tween(160)) + slideInHorizontally(tween(160)) { it / 24 }) togetherWith fadeOut(tween(120))
                 }
-            }, label = "页面切换", modifier = Modifier.padding(padding).fillMaxSize()) { (page, pagePhrase) ->
+            }, label = getString(R.string.page_transition), modifier = Modifier.padding(padding).fillMaxSize()) { (page, pagePhrase) ->
                 when (page) {
                     2 -> pagePhrase?.let { p -> Editor(p, editorCategories, onBack = { editing = null }, onDelete = { vm.delete(p) { editing = null } }, onSave = { title, content, category ->
                         val saveId = if (p.category == PhraseDao.CLIPBOARD) 0L else p.id
@@ -271,7 +292,7 @@ class MainActivity : ComponentActivity() {
                     3 -> TestPage(onBack = { testing = false })
                     1 -> SettingsPage(status, modeState, service, vm, mode, ::selectMode,
                         independent, moduleActive, moduleStatus, overlayService, onTest = { testing = true })
-                    else -> Phrases(vm, status, modeState, managingCategories = page == 4,
+                    else -> Phrases(vm, status, modeState, includeClipboard = mode == "LSPosed", managingCategories = page == 4,
                         onManageCategories = { managingCategories = it },
                         onSetup = { tab = 1 }, onEdit = { editing = it })
                 }
@@ -283,6 +304,7 @@ class MainActivity : ComponentActivity() {
         vm: PhraseViewModel,
         status: String,
         modeState: ModeState,
+        includeClipboard: Boolean,
         managingCategories: Boolean,
         onManageCategories: (Boolean) -> Unit,
         onSetup: () -> Unit,
@@ -294,7 +316,7 @@ class MainActivity : ComponentActivity() {
         val category by vm.category.collectAsStateWithLifecycle()
         val categories by vm.categories.collectAsStateWithLifecycle()
         val layout by vm.categoryDisplay.state.collectAsStateWithLifecycle()
-        val sortedCategories = layout.sorted(categories)
+        val sortedCategories = layout.sorted(categories, includeClipboard)
         val visibleCategories = layout.visible(sortedCategories)
         LaunchedEffect(category, visibleCategories) {
             if (category !in visibleCategories) visibleCategories.firstOrNull()?.let { vm.category.value = it }
@@ -314,12 +336,12 @@ class MainActivity : ComponentActivity() {
             selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
         }
         BackHandler(selectionMode) { selectedIds = emptySet() }
-        if (moving) CategoryOptions("移动 ${selectedIds.size} 条常用语", listOf("全部") + categories, { moving = false }) { name ->
+        if (moving) CategoryOptions(getString(R.string.move_phrases, selectedIds.size), listOf("全部") + categories, { moving = false }) { name ->
             moving = false
             vm.moveMany(selectedIds.toList(), name) { selectedIds = emptySet() }
         }
         movingPhraseId?.let { id ->
-            CategoryOptions("调整分类", listOf("全部") + categories, { movingPhraseId = null }) { name ->
+            CategoryOptions(getString(R.string.change_category), listOf("全部") + categories, { movingPhraseId = null }) { name ->
                 vm.moveMany(listOf(id), name) { movingPhraseId = null }
             }
         }
@@ -329,13 +351,19 @@ class MainActivity : ComponentActivity() {
                 onDismiss = { onManageCategories(false) }, onRename = { name ->
                 newCategoryName = name
                 renaming = name
-            }, onRemove = { removingCategory = it }, onReorder = vm::reorderCategories)
+            }, onRemove = { removingCategory = it }, onReorder = { names, onFailure ->
+                    val order = if (includeClipboard) names else names.toMutableList().apply {
+                        val index = layout.sorted(categories).indexOf(PhraseDao.CLIPBOARD)
+                        add(index.coerceIn(0, size), PhraseDao.CLIPBOARD)
+                    }
+                    vm.reorderCategories(order, onFailure)
+                })
         }
         removingCategory?.let { name ->
             AlertDialog(
                 onDismissRequest = { removingCategory = null },
-                title = { Text("删除分类？") },
-                text = { Text("常用语将保留在「未分类」。") },
+                title = { Text(getString(R.string.delete_category_question)) },
+                text = { Text(getString(R.string.remove_category_explanation)) },
                 confirmButton = {
                     TextButton(
                         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
@@ -343,43 +371,43 @@ class MainActivity : ComponentActivity() {
                             removingCategory = null
                             vm.removeCategory(name) {}
                         }
-                    ) { Text("删除分类") }
+                    ) { Text(getString(R.string.delete_category)) }
                 },
-                dismissButton = { TextButton(onClick = { removingCategory = null }) { Text("取消") } }
+                dismissButton = { TextButton(onClick = { removingCategory = null }) { Text(getString(R.string.cancel)) } }
             )
         }
         renaming?.let { oldName ->
             val name = newCategoryName.trim()
             val validation = when {
-                name in listOf("全部", "收藏", "未分类", PhraseDao.CLIPBOARD) -> "此名称由系统保留"
-                categories.any { it != oldName && it.equals(name, ignoreCase = true) } -> "已有同名分类"
+                name in listOf("全部", "收藏", "未分类", PhraseDao.CLIPBOARD) -> getString(R.string.reserved_category)
+                categories.any { it != oldName && it.equals(name, ignoreCase = true) } -> getString(R.string.duplicate_category)
                 else -> null
             }
             AlertDialog(
                 onDismissRequest = { renaming = null },
-                title = { Text("重命名分类") },
+                title = { Text(getString(R.string.rename_category)) },
                 text = {
-                    OutlinedTextField(newCategoryName, { newCategoryName = it }, label = { Text("分类名称") },
+                    OutlinedTextField(newCategoryName, { newCategoryName = it }, label = { Text(getString(R.string.category_name)) },
                         singleLine = true, isError = validation != null,
-                        supportingText = { Text(validation ?: "该分类下的所有词条都会同步更新") })
+                        supportingText = { Text(validation ?: getString(R.string.rename_category_description)) })
                 },
                 confirmButton = {
                     TextButton(enabled = name.isNotEmpty() && name != oldName && validation == null,
-                        onClick = { vm.renameCategory(oldName, name) { renaming = null } }) { Text("保存") }
+                        onClick = { vm.renameCategory(oldName, name) { renaming = null } }) { Text(getString(R.string.save)) }
                 },
-                dismissButton = { TextButton(onClick = { renaming = null }) { Text("取消") } }
+                dismissButton = { TextButton(onClick = { renaming = null }) { Text(getString(R.string.cancel)) } }
             )
         }
         if (managingCategories) return
         if (confirming) AlertDialog(
             onDismissRequest = { confirming = false },
-            title = { Text(if (history) "删除 ${selectedIds.size} 条剪贴板记录？" else "删除 ${selectedIds.size} 条常用语？") },
-            text = { Text("删除后无法恢复。") },
+            title = { Text(if (history) getString(R.string.delete_selected_clips, selectedIds.size) else getString(R.string.delete_selected_phrases, selectedIds.size)) },
+            text = { Text(getString(R.string.permanent_delete)) },
             confirmButton = { TextButton(onClick = {
                 confirming = false
                 vm.deleteMany(selectedIds.toList()) { selectedIds = emptySet() }
-            }) { Text("删除") } },
-            dismissButton = { TextButton(onClick = { confirming = false }) { Text("取消") } }
+            }) { Text(getString(R.string.delete)) } },
+            dismissButton = { TextButton(onClick = { confirming = false }) { Text(getString(R.string.cancel)) } }
         )
         var ordered by remember { mutableStateOf<List<Phrase>>(emptyList()) }
         var dragging by remember { mutableStateOf<Long?>(null) }
@@ -400,25 +428,25 @@ class MainActivity : ComponentActivity() {
             StatusCard(status, modeState, onSetup)
             Spacer(Modifier.height(20.dp))
             OutlinedTextField(query, { vm.query.value = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-                placeholder = { Text("搜索标题或内容") }, leadingIcon = { Icon(Icons.Default.Search, null) },
-                trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { vm.query.value = "" }) { Icon(Icons.Default.Close, "清空搜索") } }, shape = RoundedCornerShape(18.dp))
+                placeholder = { Text(getString(R.string.search_title_or_content)) }, leadingIcon = { Icon(Icons.Default.Search, null) },
+                trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { vm.query.value = "" }) { Icon(Icons.Default.Close, getString(R.string.clear_search)) } }, shape = RoundedCornerShape(18.dp))
             Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     visibleCategories.forEach { item ->
                         FilterChip(selected = category == item, onClick = { vm.category.value = item },
-                            label = { Text(CategoryDisplay.label(item)) })
+                            label = { Text(CategoryDisplay.label(this@MainActivity, item)) })
                     }
                 }
-                IconButton(onClick = { onManageCategories(true) }) { Icon(Icons.Default.Settings, "分类管理") }
+                IconButton(onClick = { onManageCategories(true) }) { Icon(Icons.Default.Settings, getString(R.string.manage_categories)) }
             }
             if (selectionMode) Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { selectedIds = emptySet() }) { Icon(Icons.Default.Close, "退出多选") }
-                Text("已选 ${selectedIds.size} 条", Modifier.weight(1f))
-                TextButton(onClick = { selectedIds = phrases.map { it.id }.toSet() }) { Text("全选") }
-                if (!history) TextButton(onClick = { moving = true }) { Text("移动分类") }
-                IconButton(onClick = { confirming = true }) { Icon(Icons.Default.Delete, "删除所选", tint = MaterialTheme.colorScheme.error) }
-            } else if (history && phrases.isNotEmpty()) Text("点按加入常用语，长按多选", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            else if (canReorder && phrases.size > 1) Text("拖动右侧手柄排序", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                IconButton(onClick = { selectedIds = emptySet() }) { Icon(Icons.Default.Close, getString(R.string.exit_selection)) }
+                Text(getString(R.string.selected_count, selectedIds.size), Modifier.weight(1f))
+                TextButton(onClick = { selectedIds = phrases.map { it.id }.toSet() }) { Text(getString(R.string.select_all)) }
+                if (!history) TextButton(onClick = { moving = true }) { Text(getString(R.string.move_category)) }
+                IconButton(onClick = { confirming = true }) { Icon(Icons.Default.Delete, getString(R.string.delete_selected), tint = MaterialTheme.colorScheme.error) }
+            } else if (history && phrases.isNotEmpty()) Text(getString(R.string.clipboard_selection_hint), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            else if (canReorder && phrases.size > 1) Text(getString(R.string.drag_phrase_hint), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             AnimatedContent(
                 targetState = phraseList,
                 contentKey = { it.category },
@@ -427,7 +455,7 @@ class MainActivity : ComponentActivity() {
                     (fadeIn(tween(200)) + slideInVertically(tween(200)) { height -> height / 32 })
                         .togetherWith(fadeOut(tween(120))).using(null)
                 },
-                label = "分类列表切换"
+                label = getString(R.string.category_transition)
             ) { shown ->
                 val phrases = shown.items
                 val listState = rememberLazyListState()
@@ -435,8 +463,8 @@ class MainActivity : ComponentActivity() {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(Icons.AutoMirrored.Filled.List, null, Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
                         Spacer(Modifier.height(12.dp))
-                        Text(if (shown.category == PhraseDao.CLIPBOARD && query.isBlank()) "暂无剪贴板记录" else if (query.isBlank()) "暂无常用语" else "没有找到匹配的常用语", style = MaterialTheme.typography.titleMedium)
-                        Text(if (shown.category == PhraseDao.CLIPBOARD && query.isBlank()) "复制文字后打开 QuickText 查看" else if (query.isBlank()) "点「新增常用语」添加" else "试试其他关键词", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(if (shown.category == PhraseDao.CLIPBOARD && query.isBlank()) getString(R.string.no_clipboard_items) else if (query.isBlank()) getString(R.string.no_phrases) else getString(R.string.no_matching_phrases), style = MaterialTheme.typography.titleMedium)
+                        Text(if (shown.category == PhraseDao.CLIPBOARD && query.isBlank()) getString(R.string.clipboard_empty_hint) else if (query.isBlank()) getString(R.string.add_phrase_hint) else getString(R.string.search_empty_hint), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 } else LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 100.dp)) {
                     items(if (dragging != null || awaitingOrder != null) ordered else phrases, key = { it.id }) { phrase ->
@@ -445,11 +473,11 @@ class MainActivity : ComponentActivity() {
                         val translation by animateFloatAsState(
                             if (lifted) dragDistance else 0f,
                             if (lifted) snap() else tween(160),
-                            label = "拖动归位",
+                            label = getString(R.string.drag_reset),
                             finishedListener = { if (!lifted && settling == phrase.id) settling = null }
                         )
-                        val scale by animateFloatAsState(if (lifted) 1.045f else 1f, tween(150), label = "抬起缩放")
-                        val shadow by animateDpAsState(if (lifted) 16.dp else 0.dp, tween(150), label = "抬起阴影")
+                        val scale by animateFloatAsState(if (lifted) 1.045f else 1f, tween(150), label = getString(R.string.lift_scale))
+                        val shadow by animateDpAsState(if (lifted) 16.dp else 0.dp, tween(150), label = getString(R.string.lift_shadow))
                         val checked = phrase.id in selectedIds
                         val press = remember { MutableInteractionSource() }
                         val pressed by press.collectIsPressedAsState()
@@ -457,7 +485,7 @@ class MainActivity : ComponentActivity() {
                             checked -> MaterialTheme.colorScheme.primaryContainer
                             pressed -> MaterialTheme.colorScheme.surfaceContainerHighest
                             else -> MaterialTheme.colorScheme.surfaceContainerLow
-                        }, tween(100), label = "词条按压")
+                        }, tween(100), label = getString(R.string.phrase_press))
                         val shape = MaterialTheme.shapes.medium
                         Card(shape = shape, colors = CardDefaults.cardColors(containerColor = color),
                             modifier = Modifier.fillMaxWidth().zIndex(if (moving) 1f else 0f)
@@ -476,7 +504,7 @@ class MainActivity : ComponentActivity() {
                                         interactionSource = press,
                                         indication = null,
                                         onClick = { if (selectionMode) toggleSelection(phrase.id) else onEdit(phrase) },
-                                        onLongClickLabel = if (history) "选择剪贴板记录" else "多选常用语",
+                                        onLongClickLabel = if (history) getString(R.string.select_clipboard_item) else getString(R.string.select_phrases),
                                         onLongClick = { toggleSelection(phrase.id) }
                                     )) {
                                     Text(phrase.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -486,9 +514,9 @@ class MainActivity : ComponentActivity() {
                                 if (selectionMode) Checkbox(checked, { toggleSelection(phrase.id) })
                                 else if (phrase.category != PhraseDao.CLIPBOARD) IconButton(onClick = { movingPhraseId = phrase.id }) {
                                     Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_phrase_category),
-                                        "调整分类", tint = MaterialTheme.colorScheme.primary)
+                                        getString(R.string.change_category), tint = MaterialTheme.colorScheme.primary)
                                 }
-                                if (canReorder) Icon(Icons.AutoMirrored.Filled.List, "拖动词条排序", modifier = Modifier.size(44.dp).pointerInput(phrase.id, canReorder, phrases, awaitingOrder) {
+                                if (canReorder) Icon(Icons.AutoMirrored.Filled.List, getString(R.string.reorder_phrase), modifier = Modifier.size(44.dp).pointerInput(phrase.id, canReorder, phrases, awaitingOrder) {
                                     detectDragGestures(onDragStart = {
                                         if (awaitingOrder != null) return@detectDragGestures
                                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -566,19 +594,19 @@ class MainActivity : ComponentActivity() {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             FilledTonalIconButton(onClick = onDismiss) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回常用语")
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, getString(R.string.back_to_phrases))
                             }
-                            Text("分类管理", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                            Text(getString(R.string.manage_categories), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                         }
                     }
                     Text(
-                        "拖动左侧手柄排序，点眼睛切换显示",
+                        getString(R.string.manage_categories_hint),
                         Modifier.padding(start = 24.dp, end = 24.dp, top = 16.dp),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     if (categories.isEmpty()) {
-                        Text("暂无自定义分类，可在编辑词条时添加。",
+                        Text(getString(R.string.no_custom_categories),
                             Modifier.padding(horizontal = 8.dp, vertical = 16.dp),
                             style = MaterialTheme.typography.bodyMedium)
                     } else {
@@ -593,12 +621,12 @@ class MainActivity : ComponentActivity() {
                                 val rowColor by animateColorAsState(
                                     if (pressed || lifted) MaterialTheme.colorScheme.primaryContainer
                                     else MaterialTheme.colorScheme.surfaceContainer,
-                                    tween(100), label = "分类按压"
+                                    tween(100), label = getString(R.string.category_press)
                                 )
-                                val scale by animateFloatAsState(if (lifted) 1.015f else 1f, tween(150), label = "分类抬起")
-                                val shadow by animateDpAsState(if (lifted) 12.dp else 0.dp, tween(150), label = "分类阴影")
+                                val scale by animateFloatAsState(if (lifted) 1.015f else 1f, tween(150), label = getString(R.string.category_lift))
+                                val shadow by animateDpAsState(if (lifted) 12.dp else 0.dp, tween(150), label = getString(R.string.category_shadow))
                                 val translation by animateFloatAsState(if (lifted) offset else 0f,
-                                    if (lifted) snap() else tween(160), label = "分类归位")
+                                    if (lifted) snap() else tween(160), label = getString(R.string.category_reset))
                                 val shape = MaterialTheme.shapes.medium
                                 val canRename = name !in CategoryDisplay.builtIn
                                 Surface(shape = shape, color = rowColor,
@@ -612,10 +640,10 @@ class MainActivity : ComponentActivity() {
                                             translationY = if (lifted) offset else translation
                                         }) {
                                     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                                        .clickable(enabled = canRename, onClickLabel = "重命名") { onRename(name) }
+                                        .clickable(enabled = canRename, onClickLabel = getString(R.string.rename)) { onRename(name) }
                                         .padding(horizontal = 4.dp),
                                         verticalAlignment = Alignment.CenterVertically) {
-                                        if (categories.size > 1) Icon(Icons.AutoMirrored.Filled.List, "拖动排序 ${CategoryDisplay.label(name)}",
+                                        if (categories.size > 1) Icon(Icons.AutoMirrored.Filled.List, getString(R.string.reorder_named_category, CategoryDisplay.label(this@MainActivity, name)),
                                             modifier = Modifier.size(44.dp).pointerInput(name) {
                                                 awaitEachGesture {
                                                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
@@ -682,17 +710,17 @@ class MainActivity : ComponentActivity() {
                                                 )
                                             }.padding(10.dp), tint = MaterialTheme.colorScheme.outline)
                                         else Spacer(Modifier.width(12.dp))
-                                        val label = CategoryDisplay.label(name)
+                                        val label = CategoryDisplay.label(this@MainActivity, name)
                                         val visible = name in visibleCategories
                                         Text(label, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
                                             color = if (visible) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 2, overflow = TextOverflow.Ellipsis)
                                         if (canRename) {
                                             IconButton(onClick = { onRename(name) }) {
-                                                Icon(Icons.Default.Edit, "重命名 $label", Modifier.size(20.dp))
+                                                Icon(Icons.Default.Edit, getString(R.string.rename_named_category, label), Modifier.size(20.dp))
                                             }
                                             IconButton(onClick = { onRemove(name) }) {
-                                                Icon(Icons.Default.Delete, "删除 $label", Modifier.size(20.dp),
+                                                Icon(Icons.Default.Delete, getString(R.string.delete_named_category, label), Modifier.size(20.dp),
                                                     tint = MaterialTheme.colorScheme.error)
                                             }
                                         }
@@ -701,7 +729,7 @@ class MainActivity : ComponentActivity() {
                                             onCheckedChange = { onVisibility(name, it) },
                                             enabled = !visible || visibleCategories.size > 1,
                                             modifier = Modifier.semantics {
-                                                contentDescription = if (visible) "隐藏 $label" else "显示 $label"
+                                                contentDescription = if (visible) getString(R.string.hide_named_category, label) else getString(R.string.show_named_category, label)
                                             }
                                         ) {
                                             val tint = LocalContentColor.current
@@ -743,7 +771,7 @@ class MainActivity : ComponentActivity() {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (categories.isEmpty()) {
-                        Text("暂无自定义分类，可在编辑词条时添加。")
+                        Text(getString(R.string.no_custom_categories))
                     } else {
                         Column(
                             Modifier.heightIn(max = 248.dp).verticalScroll(rememberScrollState()),
@@ -763,7 +791,7 @@ class MainActivity : ComponentActivity() {
                                     ) {
                                         Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_phrase_category),
                                             null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
-                                        Text(name, style = MaterialTheme.typography.bodyLarge)
+                                        Text(CategoryDisplay.label(this@MainActivity, name), style = MaterialTheme.typography.bodyLarge)
                                     }
                                 }
                             }
@@ -772,12 +800,12 @@ class MainActivity : ComponentActivity() {
                     if ("全部" in options) {
                         if (categories.isNotEmpty()) HorizontalDivider()
                         OutlinedButton(onClick = { onSelect("全部") }, modifier = Modifier.fillMaxWidth()) {
-                            Text("移出分类")
+                            Text(getString(R.string.remove_from_category))
                         }
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+            confirmButton = { TextButton(onClick = onDismiss) { Text(getString(R.string.cancel)) } }
         )
     }
 
@@ -795,8 +823,8 @@ class MainActivity : ComponentActivity() {
             ModeState.Pending -> colors.tertiaryContainer to colors.onTertiaryContainer
             ModeState.Inactive -> colors.surfaceContainerLow to colors.onSurface
         }
-        val animatedBackground by animateColorAsState(background, tween(240), label = "状态卡背景")
-        val animatedForeground by animateColorAsState(foreground, tween(240), label = "状态卡文字")
+        val animatedBackground by animateColorAsState(background, tween(240), label = getString(R.string.status_background))
+        val animatedForeground by animateColorAsState(foreground, tween(240), label = getString(R.string.status_foreground))
         return CardDefaults.cardColors(containerColor = animatedBackground, contentColor = animatedForeground)
     }
 
@@ -808,7 +836,7 @@ class MainActivity : ComponentActivity() {
             ModeState.Pending -> colors.onTertiaryContainer
             ModeState.Inactive -> colors.outline
         }
-        val animatedDot by animateColorAsState(dotColor, tween(240), label = "状态圆点")
+        val animatedDot by animateColorAsState(dotColor, tween(240), label = getString(R.string.status_dot))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Surface(modifier = Modifier.size(7.dp), shape = RoundedCornerShape(50), color = animatedDot) {}
             Text(title, style = MaterialTheme.typography.titleMedium)
@@ -823,9 +851,9 @@ class MainActivity : ComponentActivity() {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     ModeTitle(status, modeState)
                     Text(when (modeState) {
-                        ModeState.Ready -> "面板与唤出设置"
-                        ModeState.Active -> "在目标输入框中点白条选词"
-                        else -> "前往设置查看启用步骤"
+                        ModeState.Ready -> getString(R.string.overlay_settings)
+                        ModeState.Active -> getString(R.string.tap_handle_hint)
+                        else -> getString(R.string.setup_hint)
                     },
                         style = MaterialTheme.typography.bodySmall)
                 }
@@ -856,7 +884,7 @@ class MainActivity : ComponentActivity() {
         fun copyShellCommand() {
             clipboard.setPrimaryClip(android.content.ClipData.newPlainText("QuickText Shell", command))
             if (Build.VERSION.SDK_INT < 33) {
-                android.widget.Toast.makeText(this@MainActivity, "已复制命令", android.widget.Toast.LENGTH_SHORT).show()
+                android.widget.Toast.makeText(this@MainActivity, getString(R.string.command_copied), android.widget.Toast.LENGTH_SHORT).show()
             }
         }
         val backgroundContext = this@MainActivity
@@ -900,25 +928,57 @@ class MainActivity : ComponentActivity() {
         val importBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             uri?.let(vm::importBackup)
         }
+        val language = AppLanguage.selected(this)
+        var choosingLanguage by remember { mutableStateOf(false) }
+        if (choosingLanguage) {
+            AlertDialog(
+                onDismissRequest = { choosingLanguage = false },
+                title = { Text(getString(R.string.app_language)) },
+                text = {
+                    Column(Modifier.selectableGroup()) {
+                        AppLanguage.entries.forEach { option ->
+                            Row(
+                                Modifier.fillMaxWidth().selectable(
+                                    selected = option == language,
+                                    role = Role.RadioButton,
+                                    onClick = {
+                                        choosingLanguage = false
+                                        selectLanguage(option)
+                                    }
+                                ).padding(vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(selected = option == language, onClick = null)
+                                Spacer(Modifier.width(12.dp))
+                                Text(getString(option.label))
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { choosingLanguage = false }) { Text(getString(R.string.cancel)) }
+                }
+            )
+        }
         val clipLimit by vm.clipboardLimit.collectAsStateWithLifecycle()
         var limitEditor by rememberSaveable { mutableStateOf<String?>(null) }
-        limitEditor?.let { draft ->
+        limitEditor?.takeIf { mode == "LSPosed" }?.let { draft ->
             val valid = draft.toIntOrNull()?.takeIf { it in 1..1000 }
-            AlertDialog(onDismissRequest = { limitEditor = null }, title = { Text("剪贴板记录上限") },
+            AlertDialog(onDismissRequest = { limitEditor = null }, title = { Text(getString(R.string.clipboard_limit)) },
                 text = {
                     OutlinedTextField(draft, { limitEditor = it.filter(Char::isDigit).take(4) },
-                        label = { Text("保留条数") }, singleLine = true,
+                        label = { Text(getString(R.string.items_to_keep)) }, singleLine = true,
                         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number),
-                        supportingText = { Text("1–1000 条。超过上限时删除最早的记录。") })
+                        supportingText = { Text(getString(R.string.clipboard_limit_hint)) })
                 },
                 confirmButton = { TextButton(enabled = valid != null, onClick = {
                     valid?.let(vm::updateClipboardLimit)
                     limitEditor = null
-                }) { Text("保存") } },
-                dismissButton = { TextButton(onClick = { limitEditor = null }) { Text("取消") } })
+                }) { Text(getString(R.string.save)) } },
+                dismissButton = { TextButton(onClick = { limitEditor = null }) { Text(getString(R.string.cancel)) } })
         }
         LazyColumn(contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            item { Text("设置", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold) }
+            item { Text(getString(R.string.settings), style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold) }
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     val activeMode = when {
@@ -926,9 +986,9 @@ class MainActivity : ComponentActivity() {
                         else -> null
                     }
                     val modeHeading = when {
-                        mode == "LSPosed" -> "当前状态：${status.substringAfter(" · ")}"
-                        activeMode == null -> "当前状态：未激活"
-                        else -> "当前状态：$activeMode 已激活"
+                        mode == "LSPosed" -> getString(R.string.current_status, status.substringAfter(" · "))
+                        activeMode == null -> getString(R.string.current_inactive)
+                        else -> getString(R.string.current_active, if (activeMode == "无障碍") getString(R.string.accessibility_mode) else activeMode)
                     }
                     Text(modeHeading,
                         style = MaterialTheme.typography.titleMedium)
@@ -942,7 +1002,7 @@ class MainActivity : ComponentActivity() {
                             FilterChip(
                                 selected = mode == option,
                                 onClick = { onModeChange(option) },
-                                label = { Text(option) },
+                                label = { Text(if (option == "无障碍") getString(R.string.accessibility_mode) else option) },
                                 leadingIcon = if (available) {
                                     {
                                         Surface(
@@ -960,22 +1020,22 @@ class MainActivity : ComponentActivity() {
                             ModeTitle(status, modeState)
                             when (mode) {
                                 "无障碍" -> {
-                                    Text(if (state.connected) "在目标输入框中点白条选词。"
-                                        else "在系统设置中启用「QuickText 自动填充」。")
-                                    TextButton(onClick = { accessibilitySettings() }) { Text("打开无障碍设置") }
+                                    Text(if (state.connected) getString(R.string.tap_handle_instruction)
+                                        else getString(R.string.enable_accessibility_hint))
+                                    TextButton(onClick = { accessibilitySettings() }) { Text(getString(R.string.open_accessibility_settings)) }
                                 }
                                 "LSPosed" -> when {
                                     moduleStatus == ModuleStatus.RESTART_REQUIRED ->
-                                        Text("模块已加载，但填充服务未就绪。请重启设备后再试。")
+                                        Text(getString(R.string.restart_lsposed_hint))
                                     moduleActive == false ->
-                                        Text("在 LSPosed 中启用 QuickText，作用域选择「系统框架」。")
+                                        Text(getString(R.string.enable_lsposed_hint))
                                     moduleActive == true && !canOverlay -> TextButton(onClick = {
                                         startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                                             android.net.Uri.parse("package:$packageName")))
-                                    }) { Text("授权悬浮窗") }
+                                    }) { Text(getString(R.string.grant_overlay_permission)) }
                                     independent && moduleActive == true -> {
-                                        Text(if (edgeHandle) "点边缘白条或用 Shell 命令唤出面板。" else "用 Shell 命令唤出面板。")
-                                        TextButton(onClick = ::copyShellCommand) { Text("复制shell命令") }
+                                        Text(if (edgeHandle) getString(R.string.open_panel_hint) else getString(R.string.open_panel_shell_hint))
+                                        TextButton(onClick = ::copyShellCommand) { Text(getString(R.string.copy_shell_command)) }
                                     }
                                     retryPanel -> TextButton(onClick = {
                                         retryAttempt++
@@ -984,9 +1044,9 @@ class MainActivity : ComponentActivity() {
                                         } catch (_: IllegalStateException) {
                                             // Let the retry timer restore the action.
                                         }
-                                    }) { Text("重试启动") }
+                                    }) { Text(getString(R.string.retry_start)) }
                                 }
-                                else -> Text("请选择填充模式。")
+                                else -> Text(getString(R.string.choose_fill_mode))
                             }
                         }
                     }
@@ -994,19 +1054,19 @@ class MainActivity : ComponentActivity() {
             }
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("数据备份", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                    Text(getString(R.string.backup), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
                     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                         ListItem(
-                            headlineContent = { Text("导出备份") },
-                            supportingContent = { Text("常用语、分类和顺序") },
+                            headlineContent = { Text(getString(R.string.export_backup)) },
+                            supportingContent = { Text(getString(R.string.backup_contents)) },
                             modifier = Modifier.clickable(enabled = !backupBusy) {
                                 exportBackup.launch("QuickText-${java.time.LocalDate.now()}.json")
                             }
                         )
                         HorizontalDivider()
                         ListItem(
-                            headlineContent = { Text("导入备份") },
-                            supportingContent = { Text("合并导入，跳过重复项") },
+                            headlineContent = { Text(getString(R.string.import_backup)) },
+                            supportingContent = { Text(getString(R.string.import_description)) },
                             modifier = Modifier.clickable(enabled = !backupBusy) {
                                 importBackup.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
                             }
@@ -1015,16 +1075,16 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            item {
+            if (mode == "LSPosed") item {
                 Card(onClick = { limitEditor = clipLimit.toString() }, modifier = Modifier.fillMaxWidth()) {
-                    ListItem(headlineContent = { Text("剪贴板记录上限") },
-                        trailingContent = { Text("$clipLimit 条") })
+                    ListItem(headlineContent = { Text(getString(R.string.clipboard_limit)) },
+                        trailingContent = { Text(getString(R.string.clipboard_limit_value, clipLimit)) })
                 }
             }
-            item { Text("运行与唤出", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary) }
+            item { Text(getString(R.string.launch_settings), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary) }
             item {
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
-                    ListItem(headlineContent = { Text("边缘白条") }, supportingContent = { Text("轻点开合面板，横滑唤出，长按拖动") }, trailingContent = {
+                    ListItem(headlineContent = { Text(getString(R.string.edge_handle)) }, supportingContent = { Text(getString(R.string.edge_handle_hint)) }, trailingContent = {
                         Switch(edgeHandle, onCheckedChange = { enabled ->
                             edgeHandle = enabled
                             com.quicktext.overlay.IndependentOverlayService.setEdgeHandleEnabled(this@MainActivity, enabled)
@@ -1033,8 +1093,8 @@ class MainActivity : ComponentActivity() {
                     })
                     HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                     ListItem(
-                        headlineContent = { Text("仅在键盘弹出时显示白条") },
-                        supportingContent = { Text("白条隐藏时仍可用 Shell 唤出") },
+                        headlineContent = { Text(getString(R.string.keyboard_only_handle)) },
+                        supportingContent = { Text(getString(R.string.hidden_handle_hint)) },
                         trailingContent = {
                             Switch(keyboardOnly, enabled = edgeHandle, onCheckedChange = { enabled ->
                                 keyboardOnly = enabled
@@ -1045,11 +1105,11 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
-            item { Text("后台运行", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary) }
+            item { Text(getString(R.string.background_settings), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary) }
             item {
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                     ListItem(
-                        headlineContent = { Text("不在最近任务中显示") },
+                        headlineContent = { Text(getString(R.string.hide_from_recents)) },
                         trailingContent = {
                             Switch(hideRecents, onCheckedChange = {
                                 hideRecents = it
@@ -1060,8 +1120,8 @@ class MainActivity : ComponentActivity() {
                     )
                     HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                     ListItem(
-                        headlineContent = { Text("常驻通知") },
-                        supportingContent = { Text("后台易被关闭时开启") },
+                        headlineContent = { Text(getString(R.string.persistent_notification)) },
+                        supportingContent = { Text(getString(R.string.persistent_notification_hint)) },
                         trailingContent = {
                             Switch(keepAlive, onCheckedChange = { enabled ->
                                 if (enabled && Build.VERSION.SDK_INT >= 33 &&
@@ -1073,7 +1133,7 @@ class MainActivity : ComponentActivity() {
                     )
                     HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                     ListItem(
-                        headlineContent = { Text("开机自启") },
+                        headlineContent = { Text(getString(R.string.start_on_boot)) },
                         trailingContent = {
                             Switch(startOnBoot, onCheckedChange = {
                                 startOnBoot = it
@@ -1083,9 +1143,9 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
-            item { Card(onClick = onTest, modifier = Modifier.fillMaxWidth()) { ListItem(headlineContent = { Text("测试文字填充") }, leadingContent = { Icon(Icons.Default.Edit, null) }) } }
+            item { Card(onClick = onTest, modifier = Modifier.fillMaxWidth()) { ListItem(headlineContent = { Text(getString(R.string.test_fill)) }, leadingContent = { Icon(Icons.Default.Edit, null) }) } }
             item {
-                Text("Shell 唤出", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                Text(getString(R.string.shell_launch), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.height(8.dp))
                 Card(
                     onClick = ::copyShellCommand,
@@ -1095,9 +1155,17 @@ class MainActivity : ComponentActivity() {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(command, style = MaterialTheme.typography.bodySmall,
                             fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
-                        Text("复制命令", style = MaterialTheme.typography.labelMedium,
+                        Text(getString(R.string.copy_command), style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary)
                     }
+                }
+            }
+            item {
+                Card(onClick = { choosingLanguage = true }, modifier = Modifier.fillMaxWidth()) {
+                    ListItem(
+                        headlineContent = { Text(getString(R.string.app_language)) },
+                        supportingContent = { Text(getString(language.label)) }
+                    )
                 }
             }
             item { Text("QuickText ${packageManager.getPackageInfo(packageName, 0).versionName}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -1110,60 +1178,60 @@ class MainActivity : ComponentActivity() {
         var content by rememberSaveable(phrase.id) { mutableStateOf(phrase.content) }
         var category by rememberSaveable(phrase.id) { mutableStateOf(if (phrase.category in listOf("全部", PhraseDao.CLIPBOARD)) "" else phrase.category) }
         var confirmingDelete by rememberSaveable { mutableStateOf(false) }
-        if (confirmingDelete) AlertDialog(onDismissRequest = { confirmingDelete = false }, title = { Text("删除常用语？") }, text = { Text("删除后无法恢复。") }, confirmButton = { TextButton(onClick = { confirmingDelete = false; onDelete() }) { Text("删除") } }, dismissButton = { TextButton(onClick = { confirmingDelete = false }) { Text("取消") } })
+        if (confirmingDelete) AlertDialog(onDismissRequest = { confirmingDelete = false }, title = { Text(getString(R.string.delete_phrase_question)) }, text = { Text(getString(R.string.permanent_delete)) }, confirmButton = { TextButton(onClick = { confirmingDelete = false; onDelete() }) { Text(getString(R.string.delete)) } }, dismissButton = { TextButton(onClick = { confirmingDelete = false }) { Text(getString(R.string.cancel)) } })
         Column(Modifier.fillMaxSize().imePadding().padding(horizontal = 20.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
-                Text(if (fromClipboard) "加入常用语" else if (phrase.id == 0L) "新增常用语" else "编辑常用语", style = MaterialTheme.typography.titleLarge)
+                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, getString(R.string.back)) }
+                Text(if (fromClipboard) getString(R.string.save_as_phrase) else if (phrase.id == 0L) getString(R.string.add_phrase) else getString(R.string.edit_phrase), style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.weight(1f))
-                if (!fromClipboard && phrase.id != 0L) IconButton(onClick = { confirmingDelete = true }) { Icon(Icons.Default.Delete, "删除常用语") }
+                if (!fromClipboard && phrase.id != 0L) IconButton(onClick = { confirmingDelete = true }) { Icon(Icons.Default.Delete, getString(R.string.delete_phrase)) }
             }
             Spacer(Modifier.height(16.dp))
-            OutlinedTextField(title, { title = it }, label = { Text("标题（可选）") }, singleLine = true,
-                placeholder = { Text("留空时从内容生成") }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
+            OutlinedTextField(title, { title = it }, label = { Text(getString(R.string.optional_title)) }, singleLine = true,
+                placeholder = { Text(getString(R.string.title_hint)) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
             Spacer(Modifier.height(16.dp))
             var categoryMenu by remember { mutableStateOf(false) }
             ExposedDropdownMenuBox(categoryMenu, onExpandedChange = { categoryMenu = it }) {
                 OutlinedTextField(
                     category, { category = it },
-                    label = { Text("分类（可选）") },
+                    label = { Text(getString(R.string.optional_category)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().menuAnchor(ExposedDropdownMenuAnchorType.PrimaryEditable),
                     trailingIcon = {
                         ExposedDropdownMenuDefaults.TrailingIcon(
                             expanded = categoryMenu,
                             modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.SecondaryEditable)
-                                .semantics { contentDescription = "选择已有分类" }
+                                .semantics { contentDescription = getString(R.string.choose_category) }
                         )
                     },
                     shape = RoundedCornerShape(16.dp),
                     isError = category.trim() in setOf("收藏", "剪贴板", PhraseDao.CLIPBOARD),
-                    supportingText = { if (category.trim() in setOf("收藏", "剪贴板", PhraseDao.CLIPBOARD)) Text("此名称由系统保留") }
+                    supportingText = { if (category.trim() in setOf("收藏", "剪贴板", PhraseDao.CLIPBOARD)) Text(getString(R.string.reserved_category)) }
                 )
                 ExposedDropdownMenu(expanded = categoryMenu, onDismissRequest = { categoryMenu = false }) {
-                    DropdownMenuItem(text = { Text("未分类") }, onClick = { category = ""; categoryMenu = false })
+                    DropdownMenuItem(text = { Text(getString(R.string.uncategorized)) }, onClick = { category = ""; categoryMenu = false })
                     categories.forEach { name ->
-                        DropdownMenuItem(text = { Text(name) }, onClick = { category = name; categoryMenu = false })
+                        DropdownMenuItem(text = { Text(CategoryDisplay.label(this@MainActivity, name)) }, onClick = { category = name; categoryMenu = false })
                     }
                 }
             }
             Spacer(Modifier.height(16.dp))
-            OutlinedTextField(content, { content = it }, label = { Text("填充内容") }, modifier = Modifier.fillMaxWidth().weight(1f), shape = RoundedCornerShape(16.dp))
+            OutlinedTextField(content, { content = it }, label = { Text(getString(R.string.phrase_content)) }, modifier = Modifier.fillMaxWidth().weight(1f), shape = RoundedCornerShape(16.dp))
             Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Spacer(Modifier.weight(1f))
-                Button(enabled = content.isNotBlank() && category.trim() !in setOf("收藏", "剪贴板", PhraseDao.CLIPBOARD), onClick = { onSave(title, content, category.trim().ifEmpty { "全部" }) }) { Text(if (fromClipboard) "加入常用语" else "保存") }
+                Button(enabled = content.isNotBlank() && category.trim() !in setOf("收藏", "剪贴板", PhraseDao.CLIPBOARD), onClick = { onSave(title, content, category.trim().ifEmpty { "全部" }) }) { Text(if (fromClipboard) getString(R.string.save_as_phrase) else getString(R.string.save)) }
             }
         }
     }
     @Composable private fun TestPage(onBack: () -> Unit) {
-        var text by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("甲乙丙")) }
+        var text by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(getString(R.string.test_sample))) }
         Column(Modifier.fillMaxSize().imePadding().padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }; Text("测试文字填充", style = MaterialTheme.typography.titleLarge) }
-            Text("在输入框中放置光标或选中文字，再从面板选词。", style = MaterialTheme.typography.bodyMedium)
-            OutlinedTextField(text, { text = it }, label = { Text("测试输入框") },
+            Row(verticalAlignment = Alignment.CenterVertically) { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, getString(R.string.back)) }; Text(getString(R.string.test_fill), style = MaterialTheme.typography.titleLarge) }
+            Text(getString(R.string.test_fill_hint), style = MaterialTheme.typography.bodyMedium)
+            OutlinedTextField(text, { text = it }, label = { Text(getString(R.string.test_input)) },
                 modifier = Modifier.fillMaxWidth(),
                 minLines = 3, shape = RoundedCornerShape(16.dp))
-            TextButton(onClick = { text = TextFieldValue("甲乙丙") }) { Text("重置测试文字") }
+            TextButton(onClick = { text = TextFieldValue(getString(R.string.test_sample)) }) { Text(getString(R.string.reset_test_input)) }
 
         }
     }

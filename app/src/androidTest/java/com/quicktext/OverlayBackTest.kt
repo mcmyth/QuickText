@@ -34,7 +34,7 @@ class OverlayBackTest {
         }
         fun hasPanel(node: AccessibilityNodeInfo?): Boolean {
             if (node == null) return false
-            if (node.contentDescription?.toString() == "搜索常用语") return true
+            if (node.contentDescription?.toString() == inst.targetContext.getString(R.string.search_phrases)) return true
             return (0 until node.childCount).any { hasPanel(node.getChild(it)) }
         }
         fun panelVisible() = ui.windows.any { hasPanel(it.root) }

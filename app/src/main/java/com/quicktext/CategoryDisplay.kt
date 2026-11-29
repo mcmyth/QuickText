@@ -14,8 +14,8 @@ internal class CategoryDisplay private constructor(context: Context) {
     val state = MutableStateFlow(Layout(savedOrder, prefs.getStringSet("hidden", emptySet()).orEmpty().toSet()))
 
     data class Layout(val order: List<String>, val hidden: Set<String>) {
-        fun sorted(custom: List<String>): List<String> {
-            val available = builtIn + custom
+        fun sorted(custom: List<String>, includeClipboard: Boolean = true): List<String> {
+            val available = if (includeClipboard) builtIn + custom else builtIn - PhraseDao.CLIPBOARD + custom
             return (order.filter { it in available } + available).distinct()
         }
 
@@ -46,9 +46,10 @@ internal class CategoryDisplay private constructor(context: Context) {
 
     companion object {
         val builtIn = listOf("全部", PhraseDao.CLIPBOARD)
-        fun label(name: String) = when {
-            name == PhraseDao.CLIPBOARD -> "剪贴板"
-            name == "剪贴板" -> "剪贴板（自定义）"
+        fun label(context: Context, name: String) = when (name) {
+            "全部" -> AppLanguage.localizedContext(context).getString(R.string.all_categories)
+            PhraseDao.CLIPBOARD -> AppLanguage.localizedContext(context).getString(R.string.clipboard)
+            "剪贴板" -> AppLanguage.localizedContext(context).getString(R.string.custom_clipboard_label)
             else -> name
         }
 

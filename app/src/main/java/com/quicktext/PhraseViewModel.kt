@@ -15,20 +15,21 @@ class PhraseViewModel(app: Application) : AndroidViewModel(app) {
     private val dao = QuickTextDatabase.get(app).phraseDao()
     internal val categoryDisplay = CategoryDisplay.get(app)
     private val backup = PhraseBackup(QuickTextDatabase.get(app))
+    private val languageContext get() = AppLanguage.localizedContext(getApplication<Application>())
     private val resolver = app.contentResolver
     val backupBusy = MutableStateFlow(false)
     val backupFeedback = MutableStateFlow<String?>(null)
 
-    fun exportBackup(uri: Uri) = runBackup("导出") {
+    fun exportBackup(uri: Uri) = runBackup(languageContext.getString(R.string.export_action)) {
         val count = resolver.openOutputStream(uri, "wt")?.use(backup::exportTo)
-            ?: throw java.io.IOException("无法打开导出文件")
-        "已导出 $count 条常用语"
+            ?: throw java.io.IOException(languageContext.getString(R.string.open_export_failed))
+        languageContext.getString(R.string.exported_count, count)
     }
 
-    fun importBackup(uri: Uri) = runBackup("导入") {
+    fun importBackup(uri: Uri) = runBackup(languageContext.getString(R.string.import_action)) {
         val result = resolver.openInputStream(uri)?.use(backup::importFrom)
-            ?: throw java.io.IOException("无法打开备份文件")
-        "已导入 ${result.added} 条，跳过 ${result.skipped} 条重复记录"
+            ?: throw java.io.IOException(languageContext.getString(R.string.open_import_failed))
+        languageContext.getString(R.string.imported_count, result.added, result.skipped)
     }
 
     private fun runBackup(action: String, work: () -> String) {
@@ -40,11 +41,15 @@ class PhraseViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IllegalArgumentException) {
-                backupFeedback.value = "${action}失败：${e.message ?: "数据格式不正确"}"
+                backupFeedback.value = languageContext.getString(
+                    R.string.backup_error, action, languageContext.getString(
+                        (e as? InvalidBackupException)?.messageRes ?: R.string.backup_invalid_data
+                    )
+                )
             } catch (_: org.json.JSONException) {
-                backupFeedback.value = "${action}失败：请选择有效的 QuickText JSON 备份"
+                backupFeedback.value = languageContext.getString(R.string.invalid_backup_json, action)
             } catch (_: Exception) {
-                backupFeedback.value = "${action}失败：无法读写文件或访问词条数据"
+                backupFeedback.value = languageContext.getString(R.string.backup_io_error, action)
             } finally {
                 backupBusy.value = false
             }
@@ -62,7 +67,7 @@ class PhraseViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 clipboardLock.withLock { dao.trimClips(clipboardLimit.value) }
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { error.value = "清理剪贴板历史失败" }
+            catch (_: Exception) { error.value = languageContext.getString(R.string.trim_clipboard_failed) }
         }
     }
 
@@ -76,7 +81,7 @@ class PhraseViewModel(app: Application) : AndroidViewModel(app) {
                     dao.recordClip(Phrase(title.substring(0, end), content, PhraseDao.CLIPBOARD, false), clipboardLimit.value)
                 }
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { error.value = "保存剪贴板历史失败" }
+            catch (_: Exception) { error.value = languageContext.getString(R.string.save_clipboard_failed) }
         }
     }
     val query = MutableStateFlow("")
@@ -84,13 +89,13 @@ class PhraseViewModel(app: Application) : AndroidViewModel(app) {
     val saving = MutableStateFlow(false)
     val error = MutableStateFlow<String?>(null)
     val categories = dao.categories()
-        .catch { error.value = "读取分类失败，请重试"; emit(emptyList()) }
+        .catch { error.value = languageContext.getString(R.string.read_categories_failed); emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     data class PhraseList(val category: String, val items: List<Phrase>)
 
     val phraseList = combine(query, category) { q, c -> q to c }.flatMapLatest { (q, c) ->
         dao.observe(q, c).map { PhraseList(c, it) }
-            .catch { error.value = "读取常用语失败，请重试"; emit(PhraseList(c, emptyList())) }
+            .catch { error.value = languageContext.getString(R.string.read_phrases_failed); emit(PhraseList(c, emptyList())) }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PhraseList("全部", emptyList()))
     fun save(id: Long, title: String, content: String, category: String, favorite: Boolean, onSaved: () -> Unit = {}) {
         if (saving.value) return
@@ -105,14 +110,14 @@ class PhraseViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 onSaved()
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { error.value = "保存失败，内容仍保留在编辑页，请重试" }
+            catch (e: Exception) { error.value = languageContext.getString(R.string.save_phrase_failed) }
             finally { saving.value = false }
         }
     }
     private fun change(onSuccess: () -> Unit = {}, block: () -> Unit) = viewModelScope.launch {
         try { withContext(Dispatchers.IO) { block() }; onSuccess() }
         catch (e: CancellationException) { throw e }
-        catch (e: Exception) { error.value = "操作失败，请重试" }
+        catch (e: Exception) { error.value = languageContext.getString(R.string.operation_failed) }
     }
     fun delete(p: Phrase, onSuccess: () -> Unit) = change(onSuccess) { dao.delete(p) }
     fun deleteMany(ids: List<Long>, onSuccess: () -> Unit) = change(onSuccess) { dao.deleteMany(ids) }
@@ -133,7 +138,7 @@ class PhraseViewModel(app: Application) : AndroidViewModel(app) {
             throw e
         } catch (e: Exception) {
             onFailure()
-            error.value = "分类顺序保存失败，请重试"
+            error.value = languageContext.getString(R.string.category_order_failed)
         }
     }
 
@@ -146,9 +151,9 @@ class PhraseViewModel(app: Application) : AndroidViewModel(app) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: IllegalArgumentException) {
-            error.value = e.message ?: "重命名失败"
+            error.value = e.message ?: languageContext.getString(R.string.rename_failed)
         } catch (e: Exception) {
-            error.value = "重命名失败，请重试"
+            error.value = languageContext.getString(R.string.rename_retry)
         }
     }
     fun reorder(ids: List<Long>, onFailure: () -> Unit = {}) = viewModelScope.launch {
@@ -156,7 +161,7 @@ class PhraseViewModel(app: Application) : AndroidViewModel(app) {
         catch (e: CancellationException) { throw e }
         catch (e: Exception) {
             onFailure()
-            error.value = "排序保存失败，请重试"
+            error.value = languageContext.getString(R.string.phrase_order_failed)
         }
     }
 }

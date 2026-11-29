@@ -1,5 +1,7 @@
 package com.quicktext.overlay
 
+import com.quicktext.AppLanguage
+import com.quicktext.R
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -20,8 +22,9 @@ class IndependentOverlayService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        val languageContext = AppLanguage.localizedContext(this)
         getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(CHANNEL, "QuickText 独立悬浮面板", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL, languageContext.getString(R.string.notification_channel), NotificationManager.IMPORTANCE_LOW)
         )
         val stop = PendingIntent.getService(this, 0, Intent(this, javaClass).setAction(STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -30,11 +33,11 @@ class IndependentOverlayService : Service() {
         val overlayMode = mode == "LSPosed"
         startForeground(41, Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_menu_edit)
-            .setContentTitle(if (overlayMode) "QuickText 独立悬浮面板" else "QuickText 正在运行")
-            .setContentText(if (overlayMode) "LSPosed 模式 · 点击打开设置" else "无障碍模式 · 点击打开设置")
+            .setContentTitle(if (overlayMode) languageContext.getString(R.string.notification_channel) else languageContext.getString(R.string.notification_running))
+            .setContentText(if (overlayMode) languageContext.getString(R.string.notification_lsposed) else languageContext.getString(R.string.notification_accessibility))
             .setContentIntent(open)
             .setOngoing(true)
-            .addAction(Notification.Action.Builder(null, "关闭", stop).build())
+            .addAction(Notification.Action.Builder(null, languageContext.getString(R.string.close), stop).build())
             .build())
         if (!overlayMode) clearPanel()
         if (overlayMode && controller == null) {

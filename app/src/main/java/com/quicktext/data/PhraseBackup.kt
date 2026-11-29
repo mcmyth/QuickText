@@ -1,11 +1,15 @@
 package com.quicktext.data
 
+import androidx.annotation.StringRes
+import com.quicktext.R
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.Callable
+
+internal class InvalidBackupException(@param:StringRes val messageRes: Int) : IllegalArgumentException()
 
 internal class PhraseBackup(private val db: QuickTextDatabase) {
     data class ImportResult(val added: Int, val skipped: Int)
@@ -31,17 +35,17 @@ internal class PhraseBackup(private val db: QuickTextDatabase) {
             .put("categories", JSONArray(categories))
             .put("phrases", records)
         val bytes = backup.toString(2).toByteArray(Charsets.UTF_8)
-        require(bytes.size <= MAX_BYTES) { "备份超过 20 MB，无法导出" }
+        require(bytes.size <= MAX_BYTES) { throw InvalidBackupException(R.string.backup_export_too_large) }
         output.write(bytes)
         return phrases.size
     }
 
     fun importFrom(input: InputStream): ImportResult {
         val json = JSONObject(readBounded(input))
-        require(json.opt("format") == "QuickText" && json.opt("version") == 1) { "不支持此 QuickText 备份格式" }
+        require(json.opt("format") == "QuickText" && json.opt("version") == 1) { throw InvalidBackupException(R.string.backup_unsupported) }
         val categoryArray = json.getJSONArray("categories")
         val categoryOrder = List(categoryArray.length()) { i -> categoryArray.get(i) as? String ?: invalid() }
-        require(categoryOrder.none { it.isBlank() || it in RESERVED }) { "备份包含无效分类" }
+        require(categoryOrder.none { it.isBlank() || it in RESERVED }) { throw InvalidBackupException(R.string.backup_invalid_category) }
         val array = json.getJSONArray("phrases")
         val incoming = List(array.length()) { i ->
             val item = array.getJSONObject(i)
@@ -56,7 +60,7 @@ internal class PhraseBackup(private val db: QuickTextDatabase) {
                 else -> invalid()
             }
             require(content.isNotBlank() && category != PhraseDao.CLIPBOARD && category != "收藏" &&
-                useCount >= 0 && updatedAt >= 0) { "备份包含无效词条" }
+                useCount >= 0 && updatedAt >= 0) { throw InvalidBackupException(R.string.backup_invalid_phrase) }
             Phrase(0, title, content, category, favorite, useCount, updatedAt)
         }
         val dao = db.phraseDao()
@@ -86,13 +90,13 @@ internal class PhraseBackup(private val db: QuickTextDatabase) {
         while (true) {
             val size = input.read(buffer)
             if (size < 0) break
-            require(bytes.size() + size <= MAX_BYTES) { "备份不能超过 20 MB" }
+            require(bytes.size() + size <= MAX_BYTES) { throw InvalidBackupException(R.string.backup_too_large) }
             bytes.write(buffer, 0, size)
         }
         return bytes.toString(Charsets.UTF_8.name()).removePrefix("\uFEFF")
     }
 
-    private fun invalid(): Nothing = throw IllegalArgumentException("备份中的词条或分类格式不正确")
+    private fun invalid(): Nothing = throw InvalidBackupException(R.string.backup_invalid_format)
 
     private companion object {
         const val MAX_BYTES = 20 * 1024 * 1024

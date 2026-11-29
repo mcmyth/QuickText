@@ -1,5 +1,7 @@
 package com.quicktext.overlay
 
+import com.quicktext.AppLanguage
+import com.quicktext.R
 import android.content.Context
 import android.animation.ValueAnimator
 import android.graphics.Color
@@ -24,6 +26,7 @@ import kotlinx.coroutines.flow.catch
 import androidx.core.widget.doAfterTextChanged
 
 class OverlayController(private val context: Context, private val independent: Boolean = false) {
+    private val languageContext get() = AppLanguage.localizedContext(context)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private var panel: View? = null
@@ -44,7 +47,7 @@ class OverlayController(private val context: Context, private val independent: B
         // 服务启动后提前订阅；打开、搜索和切换分类只使用内存中的最新快照。
         scope.launch {
             combine(dao.categories(), dao.observe("", "全部"), com.quicktext.CategoryDisplay.get(context).state) {
-                categories, phrases, layout -> layout.visible(layout.sorted(categories)) to phrases
+                categories, phrases, layout -> layout.visible(layout.sorted(categories, includeClipboard = independent)) to phrases
             }
                 .catch { if (it is CancellationException) throw it }
                 .collect { (categories, phrases) ->
@@ -53,7 +56,7 @@ class OverlayController(private val context: Context, private val independent: B
                     updatePanel?.invoke()
                 }
         }
-        scope.launch {
+        if (independent) scope.launch {
             dao.observe("", PhraseDao.CLIPBOARD).catch { if (it is CancellationException) throw it }
                 .collect { cachedClips = it; updatePanel?.invoke() }
         }
@@ -91,7 +94,12 @@ class OverlayController(private val context: Context, private val independent: B
         // 留出系统栏安全余量；相对高度使横竖屏位置可恢复。
         p.y = (heightRatio * (height - p.height)).toInt().coerceIn(dp(32), (height-p.height-dp(32)).coerceAtLeast(dp(32)))
     }
-    fun onConfigurationChanged() { hidePanel(true); positionHandle(); refreshHandleVisibility() }
+    fun onConfigurationChanged() {
+        hidePanel(true)
+        handle?.contentDescription = languageContext.getString(R.string.overlay_handle_description)
+        positionHandle()
+        refreshHandleVisibility()
+    }
     private var keyboardProbe: View? = null
     private var imeVisibilityReceiver: android.content.BroadcastReceiver? = null
     private var lastImeBroadcastAt: Long? = null
@@ -234,7 +242,7 @@ class OverlayController(private val context: Context, private val independent: B
             return
         }
         val view = FrameLayout(context).apply {
-            contentDescription = "QuickText 入口"
+            contentDescription = languageContext.getString(R.string.overlay_handle_description)
             addView(View(context).apply { background = GradientDrawable().apply {
                 setColor(Color.WHITE); setStroke(dp(1), Color.GRAY); cornerRadius = dp(8).toFloat()
             }; translationX = if (leftEdge) -dp(24).toFloat() else dp(24).toFloat()
@@ -460,8 +468,8 @@ class OverlayController(private val context: Context, private val independent: B
             }
             frame.addView(card,FrameLayout.LayoutParams(-1,-2))
             val search = EditText(context).apply {
-                hint = "搜索常用语"
-                contentDescription = "搜索输入框"
+                hint = languageContext.getString(R.string.search_phrases)
+                contentDescription = languageContext.getString(R.string.search_field)
                 setTextColor(color.text)
                 setHintTextColor(color.muted)
                 textSize = 14f
@@ -490,7 +498,7 @@ class OverlayController(private val context: Context, private val independent: B
                 setImageResource(com.quicktext.R.drawable.ic_panel_search)
                 imageTintList = android.content.res.ColorStateList.valueOf(color.accent)
                 background = ripple(color.tint, 14, color.accent)
-                contentDescription = "搜索常用语"
+                contentDescription = languageContext.getString(R.string.search_phrases)
             }
             val categorySlot = FrameLayout(context).apply {
                 addView(categoryScroll, FrameLayout.LayoutParams(-1, -1))
@@ -523,7 +531,7 @@ class OverlayController(private val context: Context, private val independent: B
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 setPadding(dp(13), dp(13), dp(13), dp(13))
                 background = ripple(Color.TRANSPARENT, 12, color.accent)
-                contentDescription = "清空剪贴板记录"
+                contentDescription = languageContext.getString(R.string.clear_clipboard)
             }
             footer.addView(clearHistory, LinearLayout.LayoutParams(dp(44), dp(44)))
             fun footerAction(label: String, tint: Int) = text(label, 13, tint, true).apply {
@@ -531,8 +539,8 @@ class OverlayController(private val context: Context, private val independent: B
                 background = ripple(Color.TRANSPARENT, 12, tint)
                 footer.addView(this, LinearLayout.LayoutParams(dp(44), dp(44)))
             }
-            val cancelClear = footerAction("取消", color.muted)
-            val confirmClear = footerAction("清空", color.error)
+            val cancelClear = footerAction(languageContext.getString(R.string.cancel), color.muted)
+            val confirmClear = footerAction(languageContext.getString(R.string.clear), color.error)
             var confirmingClear = false
             var clearing = false
             var renderedFilters: Pair<List<String>, String>? = null
@@ -569,7 +577,7 @@ class OverlayController(private val context: Context, private val independent: B
                         filters.removeAllViews()
                         var selectedChip: View? = null
                         categories.forEach { name ->
-                            val label = com.quicktext.CategoryDisplay.label(name)
+                            val label = com.quicktext.CategoryDisplay.label(context, name)
                             val chip = text(label, 14, if (name == selected) color.accent else color.muted, name == selected).apply {
                                 gravity = Gravity.CENTER
                                 setPadding(dp(15), 0, dp(15), 0)
@@ -577,7 +585,7 @@ class OverlayController(private val context: Context, private val independent: B
                                 maxLines = 1
                                 ellipsize = android.text.TextUtils.TruncateAt.END
                                 background = ripple(if (name == selected) color.tint else color.row, 14, color.accent)
-                                contentDescription = "筛选$label"
+                                contentDescription = languageContext.getString(R.string.filter_category, label)
                                 isSelected = name == selected
                                 setOnClickListener { load(name) }
                             }
@@ -599,14 +607,14 @@ class OverlayController(private val context: Context, private val independent: B
                         confirmClear.visibility = if (confirmingClear) View.VISIBLE else View.GONE
                         cancelClear.visibility = confirmClear.visibility
                         count.text = when {
-                            confirmingClear -> "清空全部剪贴板记录？"
-                            history -> "${phrases.size} 条剪贴板记录"
-                            else -> "${phrases.size} 条常用语"
+                            confirmingClear -> languageContext.getString(R.string.clear_clipboard_question)
+                            history -> languageContext.getString(R.string.overlay_clip_count, phrases.size)
+                            else -> languageContext.getString(R.string.overlay_phrase_count, phrases.size)
                         }
                         scroll.layoutParams=scroll.layoutParams.apply { height=dp(if(phrases.isEmpty())96 else minOf(4,phrases.size)*56) }
                         if(phrases.isEmpty()) rows.addView(LinearLayout(context).apply {
                             orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER;setPadding(0,dp(16),0,dp(16))
-                            addView(text(if (query.isNotEmpty() && history) "未找到匹配记录" else if (query.isNotEmpty()) "未找到匹配常用语" else if (selected == PhraseDao.CLIPBOARD) "暂无剪贴板记录" else "还没有常用语",14,color.text,true))
+                            addView(text(if (query.isNotEmpty() && history) languageContext.getString(R.string.no_matching_clips) else if (query.isNotEmpty()) languageContext.getString(R.string.overlay_no_matching_phrases) else if (selected == PhraseDao.CLIPBOARD) languageContext.getString(R.string.no_clipboard_items) else languageContext.getString(R.string.overlay_no_phrases),14,color.text,true))
                         },LinearLayout.LayoutParams(-1,dp(96)))
                         phrases.forEach { phrase ->
                             val titleLines = phrase.title.trim().lines()
@@ -636,7 +644,7 @@ class OverlayController(private val context: Context, private val independent: B
                                 endSearch?.invoke()
                                 if (independent) {
                                     if (phrase.content.length > SystemFillEngine.MAX_TEXT_LENGTH) {
-                                        message("文本过长，超过 LSPosed 单次填充上限（${SystemFillEngine.MAX_TEXT_LENGTH} 个 UTF-16 单元）。请缩短内容后重试。", true)
+                                        message(languageContext.getString(R.string.fill_too_long, SystemFillEngine.MAX_TEXT_LENGTH), true)
                                         return@setOnClickListener
                                     }
                                     filling = scope.launch {
@@ -649,12 +657,12 @@ class OverlayController(private val context: Context, private val independent: B
                                         }
                                         if (panel !== frame) return@launch
                                         if (success) hidePanel()
-                                        else if (panel === frame) message("未能确认填充，可重启系统再试或切换到无障碍模式。", true)
+                                        else if (panel === frame) message(languageContext.getString(R.string.fill_unconfirmed_restart), true)
                                     }
                                     return@setOnClickListener
                                 }
                                 if (service == null) return@setOnClickListener
-                                message("正在填充…")
+                                message(languageContext.getString(R.string.filling))
                                 filling=scope.launch {
                                     val success=try {
                                         capture.await()
@@ -662,9 +670,9 @@ class OverlayController(private val context: Context, private val independent: B
                                         fillWithTargetFocus { service.fill(phrase.content) }
                                     }
                                         catch(e:CancellationException){throw e}
-                                        catch(e:Exception){if(panel===frame)message("服务暂不可用，请重试",true);return@launch}
+                                        catch(e:Exception){if(panel===frame)message(languageContext.getString(R.string.service_unavailable),true);return@launch}
                                     if(panel!==frame)return@launch
-                                    if(success)hidePanel() else message(service.lastFailure.ifBlank { "未能确认结果，请检查输入框" },true)
+                                    if(success)hidePanel() else message(service.lastFailure.ifBlank { languageContext.getString(R.string.fill_unconfirmed) },true)
                                 }
                             }
                             rows.addView(row,LinearLayout.LayoutParams(-1,dp(50)).apply { bottomMargin=dp(6) })
@@ -689,7 +697,7 @@ class OverlayController(private val context: Context, private val independent: B
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
-                        if (panel === frame) message("清空失败，请重试", true)
+                        if (panel === frame) message(languageContext.getString(R.string.clear_failed), true)
                     } finally {
                         clearing = false
                         clearHistory.isEnabled = true
@@ -804,7 +812,7 @@ class OverlayController(private val context: Context, private val independent: B
                 search.visibility = View.VISIBLE
                 searchButton.setImageResource(if (expanding) com.quicktext.R.drawable.ic_panel_close
                     else com.quicktext.R.drawable.ic_panel_search)
-                searchButton.contentDescription = if (expanding) "关闭搜索" else "搜索常用语"
+                searchButton.contentDescription = if (expanding) languageContext.getString(R.string.close_search) else languageContext.getString(R.string.search_phrases)
                 fun render(progress: Float) {
                     searchReveal = progress
                     val right = categorySlot.width

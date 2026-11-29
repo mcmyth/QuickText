@@ -78,8 +78,8 @@ class OverlayWindowLifecycleTest {
                 return null
             }
             waitFor("面板没有打开") { (panel.get(controller) as? View)?.hasWindowFocus() == true }
-            inst.runOnMainSync { find(panel.get(controller) as View,"搜索常用语")!!.performClick() }
-            waitFor("搜索没有获取焦点") { find(panel.get(controller) as View,"搜索输入框")?.isFocused == true }
+            inst.runOnMainSync { find(panel.get(controller) as View,inst.targetContext.getString(R.string.search_phrases))!!.performClick() }
+            waitFor("搜索没有获取焦点") { find(panel.get(controller) as View,inst.targetContext.getString(R.string.search_field))?.isFocused == true }
             val t = SystemClock.uptimeMillis()
             val ui = inst.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)
             for (a in listOf(0,1)) {
@@ -167,12 +167,12 @@ class OverlayWindowLifecycleTest {
                     ready = view?.hasWindowFocus() == true && flags != null &&
                         (flags and android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0
                 }
-                ready && node("搜索常用语") != null
+                ready && node(inst.targetContext.getString(R.string.search_phrases)) != null
             }
             val button = android.graphics.Rect()
-            node("搜索常用语")!!.getBoundsInScreen(button)
+            node(inst.targetContext.getString(R.string.search_phrases))!!.getBoundsInScreen(button)
             tap(button.exactCenterX(), button.exactCenterY())
-            waitFor { node("搜索输入框")?.isFocused == true }
+            waitFor { node(inst.targetContext.getString(R.string.search_field))?.isFocused == true }
             lateinit var panel: View
             lateinit var bar: View
             inst.runOnMainSync { panel = panelField.get(controller) as View; bar = handleField.get(controller) as View }

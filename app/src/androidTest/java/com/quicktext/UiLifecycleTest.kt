@@ -43,7 +43,7 @@ class UiLifecycleTest {
                 (main.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(main.window.decorView.windowToken,0)
             }
             SystemClock.sleep(400)
-            tap("新增常用语")
+            tap(inst.targetContext.getString(R.string.add_phrase))
             waitFor{nodes().count{it.isEditable}==3}
             val fields=nodes().filter{it.isEditable}
             val title="旋转保留标题";val body="旋转后仍保留🙂\n第二行"

@@ -1,5 +1,7 @@
 package com.quicktext.accessibility
 
+import com.quicktext.AppLanguage
+import com.quicktext.R
 import android.accessibilityservice.AccessibilityService
 import android.os.Build
 import android.os.Bundle
@@ -20,6 +22,8 @@ class QuickTextAccessibilityService : AccessibilityService() {
     private data class CursorWarning(val target: Target, val textHash: Int, val start: Int, val end: Int)
     private var cursorWarning: CursorWarning? = null
     @Volatile var lastFailure: String = ""; private set
+    private val languageContext get() = AppLanguage.localizedContext(this)
+
     private fun fail(reason: String): Boolean { lastFailure = reason; return false }
     private fun appWindows() = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
         .sortedByDescending { if (it.isFocused) 2 else if (it.isActive) 1 else 0 }
@@ -118,12 +122,12 @@ class QuickTextAccessibilityService : AccessibilityService() {
             if (fresh != null && matches(fresh)) { node = fresh; break }
             delay(60)
         }
-        val input = node ?: return@withContext fail("请点击原应用的普通输入框，再点词条即可")
+        val input = node ?: return@withContext fail(languageContext.getString(R.string.focus_original_input))
         if (!reused) target = describe(input)
         cursorWarning?.let { warning ->
             if (warning.target == target && warning.textHash == input.text?.toString().orEmpty().hashCode() &&
                 warning.start == input.textSelectionStart && warning.end == input.textSelectionEnd)
-                return@withContext fail("文字已填入，但此编辑器光标不可靠，请先在原框定位光标")
+                return@withContext fail(languageContext.getString(R.string.cursor_unreliable))
         }
         cursorWarning = null
         val old = if (input.isShowingHintText) "" else input.text?.toString().orEmpty()
@@ -147,7 +151,7 @@ class QuickTextAccessibilityService : AccessibilityService() {
                     val b = maxOf(before.selectionStart,before.selectionEnd)
                     if (a in 0..old.length && b in 0..old.length) {
                         if (!refreshFocused(input) || (if (input.isShowingHintText) "" else input.text?.toString().orEmpty()) != old)
-                            return@withContext fail("输入焦点或文字已改变，请重新点选词条")
+                            return@withContext fail(languageContext.getString(R.string.focus_or_text_changed))
                         val expected = old.substring(0,a)+text+old.substring(b)
                         connection.commitText(text,1,null)
                         // 快速编辑器可立即确认；较慢的网页仍有相同的重试时间。
@@ -159,28 +163,28 @@ class QuickTextAccessibilityService : AccessibilityService() {
                                 return@withContext true
                         }
                         // 一旦提交，不以其他引擎重试，避免重复输入。
-                        return@withContext fail("写入结果尚未确认，请先检查输入框，避免重复插入")
+                        return@withContext fail(languageContext.getString(R.string.write_unconfirmed))
                     }
                 }
             }
         }
         val start = if (old.isEmpty() && input.textSelectionStart < 0) 0 else input.textSelectionStart
         val end = if (old.isEmpty() && input.textSelectionEnd < 0) 0 else input.textSelectionEnd
-        if (start !in 0..old.length || end !in 0..old.length) return@withContext fail("此输入框不提供光标位置，无法安全插入")
+        if (start !in 0..old.length || end !in 0..old.length) return@withContext fail(languageContext.getString(R.string.cursor_unavailable))
         val left = minOf(start, end); val right = maxOf(start, end)
         fun splitsPair(i: Int) = i > 0 && i < old.length && old[i - 1].isHighSurrogate() && old[i].isLowSurrogate()
-        if (splitsPair(left) || splitsPair(right)) return@withContext fail("请在原输入框重新定位光标后点词条")
+        if (splitsPair(left) || splitsPair(right)) return@withContext fail(languageContext.getString(R.string.place_cursor))
         val value = old.substring(0, left) + text + old.substring(right)
         if (!input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
-        })) return@withContext fail("当前应用拒绝直接修改文字")
+        })) return@withContext fail(languageContext.getString(R.string.edit_rejected))
         var confirmed = input.refresh() && input.text?.toString() == value
         for (attempt in 1..4) {
             if (confirmed) break
             delay(60)
             confirmed = input.refresh() && input.text?.toString() == value
         }
-        if (!confirmed) return@withContext fail("写入结果尚未确认，请先检查输入框，避免重复插入")
+        if (!confirmed) return@withContext fail(languageContext.getString(R.string.write_unconfirmed))
         input.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
             putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, left + text.length)
             putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, left + text.length)
@@ -190,7 +194,7 @@ class QuickTextAccessibilityService : AccessibilityService() {
         delay(80)
         if (input.refresh() && (input.textSelectionStart != caret || input.textSelectionEnd != caret)) {
             cursorWarning = CursorWarning(describe(input), value.hashCode(), input.textSelectionStart, input.textSelectionEnd)
-            return@withContext fail("文字已填入，但此编辑器光标不可靠，请先在原框定位光标")
+            return@withContext fail(languageContext.getString(R.string.cursor_unreliable))
         }
         true
     }
