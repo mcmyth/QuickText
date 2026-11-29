@@ -28,6 +28,7 @@ class OverlayController(private val context: Context, private val independent: B
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private var panel: View? = null
     private var handle: View? = null
+    private var handleHiding = false
     private var opening: Job? = null
     private var targetCapture: Job? = null
     private var focusCheck: Job? = null
@@ -81,16 +82,41 @@ class OverlayController(private val context: Context, private val independent: B
     private fun positionHandle() {
         val view = handle ?: return
         val p = handleParams ?: return
+        placeHandle(p)
+        wm.updateViewLayout(view, p)
+    }
+    private fun placeHandle(p: WindowManager.LayoutParams) {
         val (width, height) = screenSize()
         p.x = if (leftEdge) 0 else (width - p.width).coerceAtLeast(0)
         // 留出系统栏安全余量；相对高度使横竖屏位置可恢复。
         p.y = (heightRatio * (height - p.height)).toInt().coerceIn(dp(32), (height-p.height-dp(32)).coerceAtLeast(dp(32)))
-        wm.updateViewLayout(view, p)
     }
     fun onConfigurationChanged() { hidePanel(true); positionHandle(); refreshHandleVisibility() }
     private var keyboardProbe: View? = null
     private var imeVisibilityReceiver: android.content.BroadcastReceiver? = null
     private var lastImeBroadcastAt: Long? = null
+
+    private var reconcileIme: Runnable? = null
+    private var pendingKeyboardVisibilityChange: Runnable? = null
+
+    private fun cancelKeyboardVisibilityChange() {
+        pendingKeyboardVisibilityChange?.let { handler.removeCallbacks(it) }
+        pendingKeyboardVisibilityChange = null
+    }
+
+    private fun updateKeyboardHandle(visible: Boolean) {
+        if (visible == normalHandleVisible) {
+            cancelKeyboardVisibilityChange()
+            return
+        }
+        if (pendingKeyboardVisibilityChange != null) return
+
+        // 输入法动画和输入框切换可能短暂报告相反的状态。
+        pendingKeyboardVisibilityChange = Runnable {
+            pendingKeyboardVisibilityChange = null
+            if (visible) showHandle() else hideHandle()
+        }.also { handler.postDelayed(it, 220) }
+    }
 
     fun refreshHandleVisibility() {
         if (!IndependentOverlayService.edgeHandleEnabled(context)) {
@@ -104,10 +130,8 @@ class OverlayController(private val context: Context, private val independent: B
                 hideHandle()
                 startKeyboardProbe()
             }
-        } else if (QuickTextAccessibilityService.instance?.isKeyboardVisible() == true) {
-            showHandle()
         } else {
-            hideHandle()
+            updateKeyboardHandle(QuickTextAccessibilityService.instance?.isKeyboardVisible() == true)
         }
     }
 
@@ -119,7 +143,14 @@ class OverlayController(private val context: Context, private val independent: B
         fun update(insets: android.view.WindowInsets?) {
             if (keyboardProbe !== probe || !probe.isAttachedToWindow) return
             val reportedAt = lastImeBroadcastAt
-            if (reportedAt != null && android.os.SystemClock.elapsedRealtime() - reportedAt < 350) return
+            if (reportedAt != null && android.os.SystemClock.elapsedRealtime() - reportedAt < 350) {
+                // Insets can settle during the broadcast grace period without another layout.
+                reconcileIme?.let { handler.removeCallbacks(it) }
+                reconcileIme = Runnable { update(probe.rootWindowInsets) }.also {
+                    handler.postDelayed(it, 350 - (android.os.SystemClock.elapsedRealtime() - reportedAt) + 1)
+                }
+                return
+            }
             val visible = if (android.os.Build.VERSION.SDK_INT >= 30) {
                 insets?.isVisible(android.view.WindowInsets.Type.ime()) == true
             } else {
@@ -127,7 +158,7 @@ class OverlayController(private val context: Context, private val independent: B
                 probe.getWindowVisibleDisplayFrame(frame)
                 screenSize().second - frame.bottom > dp(100)
             }
-            if (visible) showHandle() else hideHandle()
+            updateKeyboardHandle(visible)
         }
         probe.setOnApplyWindowInsetsListener { _, insets -> update(insets); insets }
         probe.viewTreeObserver.addOnGlobalLayoutListener { update(probe.rootWindowInsets) }
@@ -145,6 +176,8 @@ class OverlayController(private val context: Context, private val independent: B
     }
 
     private fun stopKeyboardProbe() {
+        cancelKeyboardVisibilityChange()
+        reconcileIme?.let { handler.removeCallbacks(it) }; reconcileIme = null
         imeVisibilityReceiver?.let(context::unregisterReceiver)
         imeVisibilityReceiver = null
         lastImeBroadcastAt = null
@@ -159,7 +192,7 @@ class OverlayController(private val context: Context, private val independent: B
             override fun onReceive(context: Context, intent: android.content.Intent) {
                 if (imeVisibilityReceiver !== this || !intent.hasExtra("visible")) return
                 lastImeBroadcastAt = android.os.SystemClock.elapsedRealtime()
-                if (intent.getBooleanExtra("visible", false)) showHandle() else hideHandle()
+                updateKeyboardHandle(intent.getBooleanExtra("visible", false))
             }
         }
         val filter = android.content.IntentFilter("com.quicktext.IME_VISIBILITY")
@@ -179,17 +212,33 @@ class OverlayController(private val context: Context, private val independent: B
     private var shellHandleVisible = false
 
     fun showHandle() {
+        cancelKeyboardVisibilityChange()
         normalHandleVisible = true
         attachHandle()
     }
 
     private fun attachHandle() {
-        if (handle != null) return
+        handle?.let { existing ->
+            if (handleHiding) {
+                handleHiding = false
+                val bar = (existing as FrameLayout).getChildAt(0)
+                bar.animate().withEndAction(null).cancel()
+                handleParams?.let { layout ->
+                    layout.flags = layout.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                    wm.updateViewLayout(existing, layout)
+                }
+                bar.animate().translationX(0f).setDuration(180)
+                    .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+                ServiceRuntime.handle(true)
+            }
+            return
+        }
         val view = FrameLayout(context).apply {
             contentDescription = "QuickText 入口"
             addView(View(context).apply { background = GradientDrawable().apply {
                 setColor(Color.WHITE); setStroke(dp(1), Color.GRAY); cornerRadius = dp(8).toFloat()
-            } }, FrameLayout.LayoutParams(dp(5), dp(48), Gravity.CENTER))
+            }; translationX = if (leftEdge) -dp(24).toFloat() else dp(24).toFloat()
+            }, FrameLayout.LayoutParams(dp(5), dp(48), Gravity.CENTER))
             setOnClickListener { toggle() }
             if (android.os.Build.VERSION.SDK_INT >= 29) addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
                 // 仅排除实际白条的小触摸区域，不占用屏幕其余边缘返回手势。
@@ -211,6 +260,7 @@ class OverlayController(private val context: Context, private val independent: B
             val (width, height) = screenSize()
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    view.getChildAt(0).apply { animate().cancel(); translationX = 0f }
                     downX = event.rawX; downY = event.rawY; originX = p.x; originY = p.y
                     dragging = false; moved = false; swiped = false; reveal = null
                     longPress = Runnable {
@@ -228,7 +278,7 @@ class OverlayController(private val context: Context, private val independent: B
                         p.x = (originX+dx).toInt().coerceIn(0, (width-p.width).coerceAtLeast(0))
                         p.y = (originY+dy).toInt().coerceIn(dp(32), (height-p.height-dp(32)).coerceAtLeast(dp(32)))
                         wm.updateViewLayout(view, p)
-                    } else if (!swiped && abs(dx) >= dp(2) && abs(dx) > abs(dy) * 1.2f) {
+                    } else if (!swiped && abs(dx) >= slop && abs(dx) > abs(dy) * 1.2f) {
                         longPress?.let { handler.removeCallbacks(it) }
                         longPress = null
                         swiped = true
@@ -280,14 +330,23 @@ class OverlayController(private val context: Context, private val independent: B
                 else -> false
             }
         }
-        val layout = params(dp(24), dp(64)).apply { gravity = Gravity.TOP or Gravity.LEFT }
+        val layout = params(dp(24), dp(64)).apply {
+            gravity = Gravity.TOP or Gravity.LEFT
+            windowAnimations = 0
+            placeHandle(this)
+        }
         handleParams = layout
         wm.addView(view, layout)
         handle = view
-        positionHandle()
+        view.postOnAnimation {
+            if (handle === view && view.isAttachedToWindow && !handleHiding) {
+                view.getChildAt(0).animate().translationX(0f).setDuration(180)
+                    .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+            }
+        }
         ServiceRuntime.handle(true)
     }
-    private fun remove(view: View?) { if (view?.isAttachedToWindow == true) wm.removeView(view) }
+    private fun remove(view: View?) { if (view != null && view.parent != null) wm.removeViewImmediate(view) }
     private fun releaseShellHandle() {
         if (!shellHandleVisible) return
         shellHandleVisible = false
@@ -295,11 +354,40 @@ class OverlayController(private val context: Context, private val independent: B
     }
 
     fun hideHandle() {
+        cancelKeyboardVisibilityChange()
         normalHandleVisible = false
         if (!shellHandleVisible) detachHandle()
     }
 
-    private fun detachHandle() { longPress?.let { handler.removeCallbacks(it) }; longPress = null; remove(handle); handle = null; handleParams = null; ServiceRuntime.handle(false) }
+    private fun detachHandle(immediate: Boolean = false) {
+        longPress?.let { handler.removeCallbacks(it) }; longPress = null
+        val current = handle as? FrameLayout ?: return
+        val bar = current.getChildAt(0)
+        ServiceRuntime.handle(false)
+        if (immediate || !current.isAttachedToWindow) {
+            handleHiding = false
+            bar.animate().withEndAction(null).cancel()
+            current.animate().cancel()
+            remove(current); handle = null; handleParams = null
+            return
+        }
+        if (handleHiding) return
+        handleHiding = true
+        bar.animate().withEndAction(null).cancel()
+        current.animate().cancel()
+        // 滑出期间立即释放触摸；再次显示时复用窗口并从当前位置滑回。
+        handleParams?.let { layout ->
+            layout.flags = layout.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            wm.updateViewLayout(current, layout)
+        }
+        bar.animate().translationX(if (leftEdge) -dp(24).toFloat() else dp(24).toFloat())
+            .setDuration(180).setInterpolator(android.view.animation.AccelerateInterpolator())
+            .withEndAction {
+                if (handle === current && handleHiding) {
+                    remove(current); handle = null; handleParams = null; handleHiding = false
+                }
+            }.start()
+    }
     private fun revealProgress(distance: Float, outward: Boolean): Float =
         (abs(distance) / dp(if (outward) 14 else 120)).coerceIn(0f, 1f)
 
@@ -335,6 +423,11 @@ class OverlayController(private val context: Context, private val independent: B
                 clipChildren = false
                 clipToPadding = false
                 onDismiss = { hidePanel() }
+                onSearchFocusLost = {
+                    if (panel === this && searchActive && filling?.isActive != true && !hasWindowFocus()) {
+                        hidePanel(true)
+                    }
+                }
                 onBack = {
                     if (panel === this) {
                         // 搜索键盘的返回由 endSearch 完成，不再让原应用多退一层。
@@ -768,6 +861,7 @@ class OverlayController(private val context: Context, private val independent: B
     }
 
     private class DismissiblePanel(context: Context, private val edge: Int) : FrameLayout(context) {
+        var onSearchFocusLost: (() -> Unit)? = null
         private var unregisterBack: (() -> Unit)? = null
 
         override fun onAttachedToWindow() {
@@ -778,7 +872,7 @@ class OverlayController(private val context: Context, private val independent: B
         override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
             super.onWindowFocusChanged(hasWindowFocus)
             // 部分系统在 attach 后才准备好窗口的返回分发器。
-            if (hasWindowFocus) registerBackCallback()
+            if (hasWindowFocus) registerBackCallback() else post { onSearchFocusLost?.invoke() }
         }
 
         private fun registerBackCallback() {
@@ -981,6 +1075,11 @@ class OverlayController(private val context: Context, private val independent: B
         if (panel != null || opening?.isActive == true) hidePanel()
         else openPanel(null, null, fromShell)
     }
-    fun removeAll() { stopKeyboardProbe(); hidePanel(true); hideHandle(); scope.cancel() }
+    fun removeAll() {
+        stopKeyboardProbe(); hidePanel(true)
+        normalHandleVisible = false; shellHandleVisible = false
+        detachHandle(immediate = true)
+        scope.cancel()
+    }
     private fun dp(v: Int) = (v * context.resources.displayMetrics.density).toInt()
 }
