@@ -10,3 +10,8 @@
 #-keepclassmembers class fqcn.of.javascript.interface.for.webview {
 #   public *;
 #}
+# LSPosed loads this class by name from META-INF/xposed/java_init.list.
+-keep class com.quicktext.system.SystemBridgeModule {
+    public <init>();
+    public *;
+}
