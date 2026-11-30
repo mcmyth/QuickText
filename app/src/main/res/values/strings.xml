@@ -196,4 +196,5 @@
     <string name="language_system">跟随系统</string>
     <string name="language_chinese">简体中文</string>
     <string name="language_english">English</string>
+    <string name="clipboard_unavailable_in_accessibility">剪贴板记录在无障碍模式下不可用</string>
 </resources>

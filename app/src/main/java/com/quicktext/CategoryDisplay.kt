@@ -14,8 +14,8 @@ internal class CategoryDisplay private constructor(context: Context) {
     val state = MutableStateFlow(Layout(savedOrder, prefs.getStringSet("hidden", emptySet()).orEmpty().toSet()))
 
     data class Layout(val order: List<String>, val hidden: Set<String>) {
-        fun sorted(custom: List<String>, includeClipboard: Boolean = true): List<String> {
-            val available = if (includeClipboard) builtIn + custom else builtIn - PhraseDao.CLIPBOARD + custom
+        fun sorted(custom: List<String>): List<String> {
+            val available = builtIn + custom
             return (order.filter { it in available } + available).distinct()
         }
 

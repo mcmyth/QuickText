@@ -292,7 +292,7 @@ class MainActivity : ComponentActivity() {
                     3 -> TestPage(onBack = { testing = false })
                     1 -> SettingsPage(status, modeState, service, vm, mode, ::selectMode,
                         independent, moduleActive, moduleStatus, overlayService, onTest = { testing = true })
-                    else -> Phrases(vm, status, modeState, includeClipboard = mode == "LSPosed", managingCategories = page == 4,
+                    else -> Phrases(vm, status, modeState, clipboardAvailable = mode == "LSPosed", managingCategories = page == 4,
                         onManageCategories = { managingCategories = it },
                         onSetup = { tab = 1 }, onEdit = { editing = it })
                 }
@@ -304,19 +304,22 @@ class MainActivity : ComponentActivity() {
         vm: PhraseViewModel,
         status: String,
         modeState: ModeState,
-        includeClipboard: Boolean,
+        clipboardAvailable: Boolean,
         managingCategories: Boolean,
         onManageCategories: (Boolean) -> Unit,
         onSetup: () -> Unit,
         onEdit: (Phrase) -> Unit
     ) {
         val phraseList by vm.phraseList.collectAsStateWithLifecycle()
-        val phrases = phraseList.items
         val query by vm.query.collectAsStateWithLifecycle()
         val category by vm.category.collectAsStateWithLifecycle()
+        val displayList = if (!clipboardAvailable && category == PhraseDao.CLIPBOARD) {
+            PhraseViewModel.PhraseList(PhraseDao.CLIPBOARD, emptyList())
+        } else phraseList
+        val phrases = displayList.items
         val categories by vm.categories.collectAsStateWithLifecycle()
         val layout by vm.categoryDisplay.state.collectAsStateWithLifecycle()
-        val sortedCategories = layout.sorted(categories, includeClipboard)
+        val sortedCategories = layout.sorted(categories)
         val visibleCategories = layout.visible(sortedCategories)
         LaunchedEffect(category, visibleCategories) {
             if (category !in visibleCategories) visibleCategories.firstOrNull()?.let { vm.category.value = it }
@@ -351,13 +354,7 @@ class MainActivity : ComponentActivity() {
                 onDismiss = { onManageCategories(false) }, onRename = { name ->
                 newCategoryName = name
                 renaming = name
-            }, onRemove = { removingCategory = it }, onReorder = { names, onFailure ->
-                    val order = if (includeClipboard) names else names.toMutableList().apply {
-                        val index = layout.sorted(categories).indexOf(PhraseDao.CLIPBOARD)
-                        add(index.coerceIn(0, size), PhraseDao.CLIPBOARD)
-                    }
-                    vm.reorderCategories(order, onFailure)
-                })
+            }, onRemove = { removingCategory = it }, onReorder = vm::reorderCategories)
         }
         removingCategory?.let { name ->
             AlertDialog(
@@ -448,7 +445,7 @@ class MainActivity : ComponentActivity() {
             } else if (history && phrases.isNotEmpty()) Text(getString(R.string.clipboard_selection_hint), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             else if (canReorder && phrases.size > 1) Text(getString(R.string.drag_phrase_hint), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             AnimatedContent(
-                targetState = phraseList,
+                targetState = displayList,
                 contentKey = { it.category },
                 modifier = Modifier.fillMaxWidth().weight(1f),
                 transitionSpec = {
@@ -457,6 +454,15 @@ class MainActivity : ComponentActivity() {
                 },
                 label = getString(R.string.category_transition)
             ) { shown ->
+                if (shown.category == PhraseDao.CLIPBOARD && !clipboardAvailable) {
+                    Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            getString(R.string.clipboard_unavailable_in_accessibility),
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                        )
+                    }
+                    return@AnimatedContent
+                }
                 val phrases = shown.items
                 val listState = rememberLazyListState()
                 if (phrases.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1075,10 +1081,18 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            if (mode == "LSPosed") item {
-                Card(onClick = { limitEditor = clipLimit.toString() }, modifier = Modifier.fillMaxWidth()) {
-                    ListItem(headlineContent = { Text(getString(R.string.clipboard_limit)) },
-                        trailingContent = { Text(getString(R.string.clipboard_limit_value, clipLimit)) })
+            item {
+                when (mode) {
+                    "LSPosed" -> Card(onClick = { limitEditor = clipLimit.toString() }, modifier = Modifier.fillMaxWidth()) {
+                        ListItem(headlineContent = { Text(getString(R.string.clipboard_limit)) },
+                            trailingContent = { Text(getString(R.string.clipboard_limit_value, clipLimit)) })
+                    }
+                    "无障碍" -> Card(Modifier.fillMaxWidth()) {
+                        ListItem(
+                            headlineContent = { Text(getString(R.string.clipboard)) },
+                            supportingContent = { Text(getString(R.string.clipboard_unavailable_in_accessibility)) }
+                        )
+                    }
                 }
             }
             item { Text(getString(R.string.launch_settings), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary) }

@@ -47,7 +47,7 @@ class OverlayController(private val context: Context, private val independent: B
         // 服务启动后提前订阅；打开、搜索和切换分类只使用内存中的最新快照。
         scope.launch {
             combine(dao.categories(), dao.observe("", "全部"), com.quicktext.CategoryDisplay.get(context).state) {
-                categories, phrases, layout -> layout.visible(layout.sorted(categories, includeClipboard = independent)) to phrases
+                categories, phrases, layout -> layout.visible(layout.sorted(categories)) to phrases
             }
                 .catch { if (it is CancellationException) throw it }
                 .collect { (categories, phrases) ->
@@ -601,11 +601,13 @@ class OverlayController(private val context: Context, private val independent: B
                         }
                         rows.removeAllViews();status.visibility=View.GONE
                         val history = selected == PhraseDao.CLIPBOARD
+                        val clipboardUnavailable = history && !independent
                         if (!history || cachedClips.isEmpty()) confirmingClear = false
                         clearHistory.visibility = if (history && cachedClips.isNotEmpty() && !confirmingClear) View.VISIBLE else View.GONE
                         clearHistory.isEnabled = !clearing
                         confirmClear.visibility = if (confirmingClear) View.VISIBLE else View.GONE
                         cancelClear.visibility = confirmClear.visibility
+                        count.visibility = if (clipboardUnavailable) View.GONE else View.VISIBLE
                         count.text = when {
                             confirmingClear -> languageContext.getString(R.string.clear_clipboard_question)
                             history -> languageContext.getString(R.string.overlay_clip_count, phrases.size)
@@ -614,7 +616,16 @@ class OverlayController(private val context: Context, private val independent: B
                         scroll.layoutParams=scroll.layoutParams.apply { height=dp(if(phrases.isEmpty())96 else minOf(4,phrases.size)*56) }
                         if(phrases.isEmpty()) rows.addView(LinearLayout(context).apply {
                             orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER;setPadding(0,dp(16),0,dp(16))
-                            addView(text(if (query.isNotEmpty() && history) languageContext.getString(R.string.no_matching_clips) else if (query.isNotEmpty()) languageContext.getString(R.string.overlay_no_matching_phrases) else if (selected == PhraseDao.CLIPBOARD) languageContext.getString(R.string.no_clipboard_items) else languageContext.getString(R.string.overlay_no_phrases),14,color.text,true))
+                            val emptyMessage = when {
+                                clipboardUnavailable -> R.string.clipboard_unavailable_in_accessibility
+                                query.isNotEmpty() && history -> R.string.no_matching_clips
+                                query.isNotEmpty() -> R.string.overlay_no_matching_phrases
+                                history -> R.string.no_clipboard_items
+                                else -> R.string.overlay_no_phrases
+                            }
+                            addView(text(languageContext.getString(emptyMessage), 14, color.text, true).apply {
+                                gravity = Gravity.CENTER
+                            })
                         },LinearLayout.LayoutParams(-1,dp(96)))
                         phrases.forEach { phrase ->
                             val titleLines = phrase.title.trim().lines()

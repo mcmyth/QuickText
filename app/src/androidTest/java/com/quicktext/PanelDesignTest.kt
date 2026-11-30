@@ -62,8 +62,11 @@ class PanelDesignTest {
             val clipboardFilter = inst.targetContext.getString(
                 R.string.filter_category, inst.targetContext.getString(R.string.clipboard)
             )
-            assertNull(node(clipboardFilter))
+            tap(clipboardFilter)
+            waitFor { node(inst.targetContext.getString(R.string.clipboard_unavailable_in_accessibility)) != null }
             assertNull(node(clip.title))
+            tap(inst.targetContext.getString(R.string.filter_category, inst.targetContext.getString(R.string.all_categories)))
+            waitFor { node("产品报价") != null }
             waitFor { node(inst.targetContext.getString(R.string.filter_category, "界面预览")) != null }
             val card = frame!!.getChildAt(0) as android.widget.LinearLayout
             val toolbar = card.getChildAt(0) as android.widget.LinearLayout
